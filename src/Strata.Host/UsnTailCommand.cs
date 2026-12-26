@@ -71,7 +71,7 @@ internal static class UsnTailCommand
                     break;
                 }
 
-                var size = metadata.TryReadById(change.FileId, out var meta)
+                var size = metadata.ReadById(change.FileId, out var meta) == FileReadStatus.Ok
                     ? ByteSize.Format(meta.LogicalSize) + (meta.HasMultipleLinks ? $" x{meta.LinkCount}" : "")
                     : "(gone)";
 

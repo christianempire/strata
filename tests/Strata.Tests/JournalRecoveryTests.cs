@@ -363,10 +363,10 @@ public sealed class JournalRecoveryTests
     /// <summary>Every file exists and is a kilobyte. The sizes are not what these tests are about.</summary>
     private sealed class AllFilesSameSize : IFileMetadataReader
     {
-        public bool TryReadById(long fileId, out FileMetadata metadata)
+        public FileReadStatus ReadById(long fileId, out FileMetadata metadata)
         {
             metadata = new FileMetadata(1024, 1024, 0x80, DateTime.UnixEpoch, 1);
-            return true;
+            return FileReadStatus.Ok;
         }
     }
 

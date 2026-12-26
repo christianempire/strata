@@ -550,6 +550,47 @@ public sealed class Tier2ScannerTests
         Assert.Equal(1 * MB, delta.OwnOnDiskDelta);
     }
 
+    /// <summary>pagefile.sys changes and will not open. That does not make it deleted.</summary>
+    [Fact]
+    public void AFileThatWillNotOpenKeepsItsRecordedSize()
+    {
+        var journal = new FakeUsnJournal().Add(Change(1, Dir, "", UsnChangeKind.DataChanged));
+        var metadata = new FakeMetadataReader().Lock(1);
+        var store = new FakeFileStateStore()
+            .WithDirectory(Dir)
+            .WithEntry(new StoredEntry(Dir, "pagefile.sys", 1, 12_288 * MB, 12_288 * MB, false));
+
+        var result = Run(journal, metadata, store);
+
+        Assert.Empty(result.Deltas);
+        Assert.Equal(12_288 * MB, Assert.Single(store.Entries).LogicalSize);
+    }
+
+    /// <summary>A file still being deleted refuses to open as well, and the journal says which it is.</summary>
+    [Fact]
+    public void AFileThatWillNotOpenBecauseItIsBeingDeletedIsRemoved()
+    {
+        var journal = new FakeUsnJournal().Add(Change(1, Dir, "", UsnChangeKind.Deleted));
+        var metadata = new FakeMetadataReader().Lock(1);
+        var store = new FakeFileStateStore()
+            .WithDirectory(Dir)
+            .WithEntry(new StoredEntry(Dir, "old.bin", 1, 8 * MB, 8 * MB, false));
+
+        var result = Run(journal, metadata, store);
+
+        Assert.Empty(store.Entries);
+        Assert.Equal(-8 * MB, result.Deltas[Dir].OwnBytesDelta);
+    }
+
+    [Theory]
+    [InlineData(87, FileReadStatus.Gone)] // an ID no file has any more
+    [InlineData(2, FileReadStatus.Gone)]
+    [InlineData(5, FileReadStatus.Unreadable)]
+    [InlineData(32, FileReadStatus.Unreadable)]
+    [InlineData(4392, FileReadStatus.Unreadable)] // an invalid reparse point, seen on E:
+    public void OnlyAnIdThatNoLongerExistsMeansGone(int error, FileReadStatus expected)
+        => Assert.Equal(expected, Strata.Platform.Win32FileMetadataReader.Classify(error));
+
     [Fact]
     public void AQuietTickDoesNothingAndCostsNothing()
     {

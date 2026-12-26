@@ -103,8 +103,27 @@ public interface IFileMetadataReader
     /// <summary>
     /// Reads current metadata for a file, by ID, relative to a volume.
     /// </summary>
-    /// <returns>False if the file no longer exists or cannot be opened, which is routine.</returns>
-    bool TryReadById(long fileId, out FileMetadata metadata);
+    /// <param name="metadata">Only meaningful when the result is <see cref="FileReadStatus.Ok"/>.</param>
+    FileReadStatus ReadById(long fileId, out FileMetadata metadata);
+}
+
+/// <summary>What asking about a file by its ID came to.</summary>
+public enum FileReadStatus
+{
+    Ok = 0,
+
+    /// <summary>No file has this ID any more. Routine: it was deleted after the journal named it.</summary>
+    Gone,
+
+    /// <summary>
+    /// The file is there and would not be opened: held exclusively, or not ours to read.
+    /// </summary>
+    /// <remarks>
+    /// Not the same as gone, and it was taken for it. A baseline reads sizes from the directory and
+    /// opens no file, so it records <c>pagefile.sys</c>; the first tick to see it change could not
+    /// open it and took it off the totals, 12 GiB on E: and 2 on C:, until the next baseline.
+    /// </remarks>
+    Unreadable,
 }
 
 /// <summary>Current metadata for one file.</summary>

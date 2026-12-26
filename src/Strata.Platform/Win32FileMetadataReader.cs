@@ -43,13 +43,14 @@ public sealed class Win32FileMetadataReader : IFileMetadataReader, IFilePathReso
 
     public bool IsOpen => !_volumeHint.IsInvalid;
 
-    public bool TryReadById(long fileId, out FileMetadata metadata)
+    public FileReadStatus ReadById(long fileId, out FileMetadata metadata)
     {
         metadata = default;
 
         if (!IsOpen)
         {
-            return false;
+            // The volume would not open, which says nothing about the file.
+            return FileReadStatus.Unreadable;
         }
 
         var descriptor = new FILE_ID_DESCRIPTOR
@@ -72,14 +73,12 @@ public sealed class Win32FileMetadataReader : IFileMetadataReader, IFilePathReso
 
         if (handle.IsInvalid)
         {
-            // Routine: the file was deleted between the journal recording it and us looking. The
-            // caller falls back to the size already recorded, which is the correct last-known value.
-            return false;
+            return Classify(Marshal.GetLastPInvokeError());
         }
 
         if (!Kernel32.GetFileInformationByHandle(handle, out var info))
         {
-            return false;
+            return FileReadStatus.Unreadable;
         }
 
         var logical = ((long)info.nFileSizeHigh << 32) | info.nFileSizeLow;
@@ -94,8 +93,22 @@ public sealed class Win32FileMetadataReader : IFileMetadataReader, IFilePathReso
             // change has to be fanned out across several directory entries.
             (int)info.nNumberOfLinks);
 
-        return true;
+        return FileReadStatus.Ok;
     }
+
+    /// <summary>
+    /// Whether a file that would not open by ID is gone or only out of reach.
+    /// </summary>
+    /// <remarks>
+    /// An ID that no longer belongs to a file is an invalid parameter to NTFS, measured on the target
+    /// machine, rather than a file not found. Everything else is a refusal by something that exists.
+    /// </remarks>
+    internal static FileReadStatus Classify(int nativeErrorCode)
+        => nativeErrorCode is Kernel32.ERROR_INVALID_PARAMETER
+            or Kernel32.ERROR_FILE_NOT_FOUND
+            or Kernel32.ERROR_PATH_NOT_FOUND
+            ? FileReadStatus.Gone
+            : FileReadStatus.Unreadable;
 
     /// <summary>
     /// Resolves a file's path, relative to the volume root, from its ID.

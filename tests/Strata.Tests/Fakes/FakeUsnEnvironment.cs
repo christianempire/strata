@@ -51,6 +51,7 @@ internal sealed class FakeMetadataReader : IFileMetadataReader, IFilePathResolve
 {
     private readonly Dictionary<long, FileMetadata> _files = [];
     private readonly Dictionary<long, string> _paths = [];
+    private readonly HashSet<long> _locked = [];
 
     internal int ReadCount { get; private set; }
 
@@ -75,10 +76,21 @@ internal sealed class FakeMetadataReader : IFileMetadataReader, IFilePathResolve
         return this;
     }
 
-    public bool TryReadById(long fileId, out FileMetadata metadata)
+    /// <summary>Makes a file refuse to open, as the page file does.</summary>
+    internal FakeMetadataReader Lock(long fileId)
+    {
+        _locked.Add(fileId);
+        return this;
+    }
+
+    public FileReadStatus ReadById(long fileId, out FileMetadata metadata)
     {
         ReadCount++;
-        return _files.TryGetValue(fileId, out metadata);
+        metadata = default;
+
+        return _locked.Contains(fileId) ? FileReadStatus.Unreadable
+            : _files.TryGetValue(fileId, out metadata) ? FileReadStatus.Ok
+            : FileReadStatus.Gone;
     }
 
     public bool TryGetPath(long fileId, out string volumeRelativePath)

@@ -235,11 +235,19 @@ public sealed class Tier2Scanner
         _storeClock.Stop();
 
         _metaClock.Start();
-        var exists = _metadata.TryReadById(change.FileId, out var current);
+        var read = _metadata.ReadById(change.FileId, out var current);
         _metaClock.Stop();
         metadataReads++;
 
-        if (!exists)
+        if (read == FileReadStatus.Unreadable && (change.Kind & UsnChangeKind.Deleted) == 0)
+        {
+            // Still there, at a size only its directory could tell us. The recorded one stands until
+            // a baseline reads it. With a deletion in the journal it is on its way out instead: a
+            // file being deleted refuses to open too.
+            return 0;
+        }
+
+        if (read != FileReadStatus.Ok)
         {
             // Gone. Its last recorded size is the correct final value: the journal cannot tell us
             // how big it was, and the filesystem no longer can either.
