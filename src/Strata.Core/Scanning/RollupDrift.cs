@@ -20,6 +20,12 @@ namespace Strata.Core.Scanning;
 /// Only drift upward is acted on. Drift downward is indistinguishable from the volume legitimately
 /// filling with things a scan cannot read.
 /// </para>
+/// <para>
+/// And only on a tick that has read the journal to its end. Until then the recorded side is old and
+/// the used side is not, so a large deletion still waiting in the journal looks exactly like drift.
+/// That was 29 of the 32 baselines this ran on E: in its first two months, each one a full scan to
+/// learn what the next few ticks were about to say.
+/// </para>
 /// </remarks>
 public static class RollupDrift
 {
@@ -47,4 +53,10 @@ public static class RollupDrift
 
     public static bool NeedsBaseline(long overcountBytes, long capacityBytes)
         => overcountBytes > Tolerance(capacityBytes);
+
+    /// <summary>
+    /// The same question, asked of a tick that may have left part of the journal unread.
+    /// </summary>
+    public static bool NeedsBaseline(long overcountBytes, long capacityBytes, bool catchingUp)
+        => !catchingUp && NeedsBaseline(overcountBytes, capacityBytes);
 }

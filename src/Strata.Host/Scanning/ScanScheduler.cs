@@ -667,10 +667,11 @@ internal sealed partial class ScanScheduler : IHostedService, IDisposable
 
         // A tick that ran can still be wrong. The rollup is kept by deltas between baselines, and a
         // delta lost to a bug stays lost: E: reported 1,446 GB on a disk with 939 GB used while every
-        // tick succeeded. Drift above the volume is the one symptom that cannot be legitimate, so it
-        // gets the same remedy as a lost journal, through the same gate and the same cooldown.
+        // tick succeeded. Once the journal has been read to its end, drift above the volume cannot be
+        // legitimate, so it gets the same remedy as a lost journal, through the same gate and the same
+        // cooldown. Before that it usually is: the deletions are in the part not read yet.
         if (outcome.OvercountBytes is { } over
-            && RollupDrift.NeedsBaseline(over, volume.TotalBytes)
+            && RollupDrift.NeedsBaseline(over, volume.TotalBytes, outcome.CatchingUp)
             && _cadence.MayRebaseline(volume.GuidPath, DateTime.UtcNow, cadence))
         {
             RecoverWithBaseline(

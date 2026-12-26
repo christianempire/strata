@@ -59,6 +59,17 @@ public sealed class RollupDriftTests
         Assert.False(RollupDrift.NeedsBaseline(over, Capacity));
     }
 
+    /// <summary>
+    /// The deletions that would explain the difference may be in the part of the journal not read
+    /// yet. On E: they were, 29 times out of 32.
+    /// </summary>
+    [Fact]
+    public void ATickThatIsStillCatchingUpSaysNothingAboutDrift()
+    {
+        Assert.False(RollupDrift.NeedsBaseline(120 * GB, Capacity, catchingUp: true));
+        Assert.True(RollupDrift.NeedsBaseline(120 * GB, Capacity, catchingUp: false));
+    }
+
     [Theory]
     [InlineData(1_000L * GB, 10L * GB)]
     [InlineData(50L * GB, 1L << 30)] // 1% would be 500 MB; the floor holds
