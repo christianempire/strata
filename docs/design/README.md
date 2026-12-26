@@ -76,10 +76,11 @@ leaving them out, so the screen covers interval, CPU threshold, borderless-fulls
 priority, exclusions, per-volume scans and the audit log.
 
 **The elevation story is only told when elevation is the cause.** The mockups attribute the whole
-undercount to unreadable directories. On the target machine C: currently reports a 58 GB gap with
-*zero* unreadable directories, so the note names what the rest actually is — filesystem metadata,
-hardlinked bytes counted once at their first path, and writes since the last scan — rather than
-blaming a cause that is not there. A volume that has never been scanned is reported as not scanned
+undercount to unreadable directories. The note counts them and calls them part of the gap, because
+nobody has measured how much of it they hold; with none, it names what the rest is — filesystem
+metadata, hardlinked bytes counted once at their first path, and writes since the last scan. This
+used to say C: had a 58 GB gap with *zero* unreadable directories. It had 364: ticks recorded none,
+and the screen reads the newest snapshot. A volume that has never been scanned is reported as not scanned
 rather than as a whole-disk undercount.
 
 **The 30-day sparkline has a state the mockups do not.** It buckets to one reading per day, which

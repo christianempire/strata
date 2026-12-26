@@ -136,10 +136,25 @@ a moved directory carries its recorded totals from one ancestor chain to the oth
 is taken out with anything still recorded beneath it, after the tick's own deltas, which makes a
 deletion the point where drift beneath it is corrected.
 
-What catches the next one is `RollupDrift`. After each scheduled tick the gap between recorded size
-on disk and used space is compared with the same gap at the last baseline; past 1% of the volume the
-same gated, rate-limited baseline as a lost journal runs. Drift above the volume is the one symptom
-that cannot be legitimate. Drift below it can, and is never acted on.
+What catches the next one is `RollupDrift`. After each scheduled tick that has read the journal to its
+end, the gap between recorded size on disk and used space is compared with the same gap at the last
+baseline; past 1% of the volume the same gated, rate-limited baseline as a lost journal runs. Drift
+above the volume is then the one symptom that cannot be legitimate. Drift below it can, and is never
+acted on. A tick that is still catching up says nothing either way: the deletions that explain the
+difference may be in the part not read yet, and were in 29 of the 32 baselines this ran on E: before
+it knew the difference.
+
+**A baseline hands over at the journal position from before it started**, so the first tick reads
+everything that changed while it ran and since. Reading something the scan already saw is harmless,
+because a tick compares the record with the disk rather than adding up events. While the scan runs
+the cursor is one no journal can resume from, so a baseline that is interrupted asks for another
+instead of letting ticks count changes against a half-filled table.
+
+**What the journal says is not always where the file is, or whether it is there.** An installer
+creates a file in a staging directory, links it into place and deletes the staging link, and the last
+record of that names a directory that no longer exists. When links are involved or the directory is
+unknown, the file's own path decides. And a file that will not open is not a deleted one:
+`pagefile.sys` refuses every open, and keeps the size its baseline read from the directory.
 
 **Elevation: settled, and better than the brief assumed.** Reading the journal needs no elevation at
 all. A directory handle on the volume root plus `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL` is sufficient;
@@ -162,7 +177,8 @@ E: are quiet and still match the old numbers; the earlier measurement generalise
 
 Cost per record is fine at 0.2-1.3 ms. The budget breaks because C: routinely produces 20,000-50,000
 records in an ordinary fifteen-minute tick, which no per-record cost this design achieves would fit
-into 2 s. This is not a frame-drop risk - scan threads stay in background I/O mode throughout - but
+into 2 s. This is not a frame-drop risk - baseline workers, ticks and retention all run in background
+I/O mode - but
 a long tick holds the SQLite write transaction for its whole duration, and the WAL grows while it
 does. See docs/MEASUREMENTS.md, "Twenty-two days resident".
 
@@ -173,8 +189,9 @@ prevent.
 This used to say the journal is a durable queue, so falling behind is safe and self-healing. It is
 durable and **finite**: at the Windows default of 32 MiB, C:'s held roughly 220,000–350,000 records,
 which at the churn rate measured during a heavy build is about half an hour of history. Falling
-behind is safe only while the deficit stays inside that window. A tick that hits its record cap
-therefore comes back after `CatchUpIntervalSeconds` — 60 by default, against 900 — because 50,000
+behind is safe only while the deficit stays inside that window. A tick that hits its record cap reads
+again while there is room left in its 2 s, in the same transaction and as the same snapshot, which on
+E: came to between one read and eight. If it is still behind after that it comes back after `CatchUpIntervalSeconds` — 60 by default, against 900 — because 50,000
 records every 900 s drains 55 a second and the volume was writing 116. Only the volume that is
 behind is accelerated; each volume carries its own due time.
 
@@ -213,7 +230,7 @@ Implemented as hard requirements, not best-effort.
 
 | Guard | Mechanism | Notes |
 |---|---|---|
-| Low I/O priority | `THREAD_MODE_BACKGROUND_BEGIN` per scan thread | Per-thread, not process-wide, so the API and UI are never throttled by a scan. Released when the thread finishes. |
+| Low I/O priority | `THREAD_MODE_BACKGROUND_BEGIN` per scan thread | Per-thread, not process-wide, so the API and UI are never throttled by a scan. Held by baseline workers for their lifetime, and by the scheduler thread for each tick and retention pass. |
 | Low I/O priority (per handle) | `FileIoPriorityHintInfo` = `IoPriorityHintVeryLow` | Complementary; one call per directory handle. |
 | Gaming / fullscreen | `SHQueryUserNotificationState`, re-checked every 60 s | Defers on `QUNS_RUNNING_D3D_FULL_SCREEN`, `QUNS_PRESENTATION_MODE`, `QUNS_BUSY`. Known gap: misses borderless-windowed games, so Phase 2 supplements with a foreground-window-covers-monitor check. |
 | User actively typing | `GetLastInputInfo` | Defers Tier 1 only. Tier 2 is cheap enough to run regardless. |
@@ -298,10 +315,12 @@ keeps full resolution when directory rollups get downsampled.
 
 **Retention**, run nightly, RRD-style and configurable: every measurement for 7 days, hourly for 30
 days, daily for 1 year, weekly forever. Built in Phase 4 as `RetentionPolicy` in Core and
-`RetentionRepository` in Storage, run on the scheduler thread after that cycle's ticks so it cannot
-contend with one for the write lock. It applies to `dir_history` and, by age rather than by
-downsampling, to `scan_log`. Measured at 2.4 s for a steady-state nightly pass; see
-docs/MEASUREMENTS.md.
+`RetentionPass` in Storage, run on the scheduler thread after that cycle's ticks so it cannot contend
+with one for the write lock. It applies to `dir_history` and, by age rather than by downsampling, to
+`scan_log`. It works in slices of about 100,000 rows, each its own transaction and around a tenth of
+a second. It starts only when a tick would be allowed to, and stops between slices when a game or a
+presentation comes up, to carry on from there later. The whole pass takes 15 to 27 s over 15.8M rows;
+see docs/MEASUREMENTS.md.
 
 > **One constraint the sparse history imposes on retention.** Because "the size at T" is the latest
 > row at or before T, downsampling must never delete a directory's last row before the horizon — it
@@ -380,6 +399,8 @@ GET|PUT /settings
 Hosted by `strata serve`, in the same process as the scanner. Bound to `127.0.0.1` and `::1` by
 address rather than to the string `localhost`, because local-only is a hard constraint rather than a
 default: an explicit Kestrel `Listen` also overrides anything `ASPNETCORE_URLS` might try to bind.
+A request whose `Host` or `Origin` is not this machine gets a 403, because a web page can point its
+own name at 127.0.0.1 and the browser then lets it read the answers. See `LocalRequests`.
 
 Five things about it are decisions rather than details:
 
@@ -427,7 +448,7 @@ that table and use their flags, so a measurement run stays reproducible.
 
 ### UI (Phase 3b, built)
 
-Dark, dense, information-first. An instrument panel, not a marketing page. Angular 19 standalone
+Dark, dense, information-first. An instrument panel, not a marketing page. Angular 21 standalone
 components in `src/Strata.Web`, compiled by `ng build` at build time and served as static files by
 the same host that serves the API.
 

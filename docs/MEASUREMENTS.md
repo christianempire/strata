@@ -1401,17 +1401,91 @@ volume runs the gated, rate-limited recovery baseline. Its first ticks on the fi
 the requested baselines ran, measured E: at 474.7 GB over, C: at 88 GB and D: at 9.5 GB, and queued a
 recovery for each that waited for the machine to be idle, as it should.
 
+## Two months resident - 26 Dec 2026
+
+Read from the installed build's `scan_log` and database, then measured on copies of that database
+against the live journals.
+
+**The drift guard fired 32 times on E: in two months, and every one was avoidable.** The section
+above predicted a fifth cause if it ever fired. There were two, and neither was a lost delta:
+
+- In 29 cases the tick before it was still catching up. The files were already deleted, so used space
+  had fallen; the records saying so had not been read.
+- In the other three, a **blind window**. A baseline cleared the cursor and the
+  next tick started from the end of the journal, fifteen minutes later. Nothing read what happened in
+  between. The overcount appeared in full on the first tick after the baseline:
+
+| Baseline of E: | Overcount at the next tick | Records that tick read |
+|---|---:|---:|
+| 10 Nov 23:00 | 16.9 GB | 0 |
+| 3 Dec 20:29 | 50.4 GB | 0 |
+| 14 Dec 21:43 | 23.2 GB | 0 |
+
+After the fix, the first tick after a baseline of E: read 97 records.
+
+**What else the recorded totals were missing**
+
+| Cause | Size | Where |
+|---|---:|---|
+| Files recorded under a staging directory that no longer exists | 5.3 GB, 24,342 files | C: |
+| `pagefile.sys`, taken for deleted because it will not open | 12 GiB and 2 GiB | E:, C: |
+
+And one that went both ways: the eight workers of a baseline shared the array that says which files
+are second links, so a worker could read another's answers. One scan of E: left 1,893 files (269 MB)
+counted nowhere and counted 8,883 twice (95 MB), different ones each time.
+
+**The check that found the second one in the table**, and the one to repeat after touching Tier 2: baseline E: into
+a copy, wind the cursor back to the oldest record in the journal, and let it tick until it has caught
+up. Everything in the journal is already in the baseline, so nothing may change. The first run lost
+12 GiB. After the fix, 5,462,836 records later:
+
+| E: | Root total | Sum of `files` | Files |
+|---|---:|---:|---:|
+| Baseline | 833,522,070,127 | 833,522,070,127 | 1,248,857 |
+| Journal replayed, 550 MB | 833,407,741,359 | 833,407,741,359 | 1,248,870 |
+
+The 0.1 GB between the rows is what changed on the volume in those two minutes.
+
+**Catching up.** E: was found 424 MB behind in a 512 MB journal, on ticks that took 0.3 s a minute.
+Reading again while the 2 s budget has room, the replay above drained the whole journal in 37 ticks
+of 50,000 to 400,000 records, 148,000 on average, against a fixed 50,000.
+
+**A tick with nothing to do cost 0.8 s on C:.** `CreateIncrementalSnapshot` counted the volume's
+743,000 `dir_totals` rows to learn the directory count its root row already holds.
+
+| Recording the snapshot and history, C: | Before | After |
+|---|---:|---:|
+| Tick with 0-60 records | 664-888 ms | 3 ms |
+
+**Retention** averaged 40 s in December and reached 66.7 s, ungated, against the 2.4 s measured in
+August: the history had grown from 3.9M rows to 15.4M, and the window function sorted all of it. The
+rule now needs only the next row in primary-key order, so nothing is sorted, and it runs in slices:
+
+| 15.8M rows | One statement | Sliced |
+|---|---:|---:|
+| Finding the rows to remove | 17.5 s | 14.5 s |
+| Longest it cannot be interrupted | all of it | 0.12 s |
+
+Both select the same 27,087 rows on the same data. A pass that removed 174,268 rows took 26.8 s.
+
+**Ghost directories.** 345,178 directories (312,163 on E:) had disappeared across a baseline without a
+closing row, so past views went on showing them at their last size: `E:\GamcoreGames` at 0.7 GB held
+1,900 GB of subfolders. Migration 009 closes them, in about 17 s, once. Afterwards no directory
+sampled across a month of snapshots on C: and E: measures less than its children.
+
 ## Still not measured
 
-- **Whether the drift guard ever fires again.** It should not, now that the causes found are fixed.
-  If `scan_log` shows "the recorded total had drifted" on any volume, there is a fifth cause, and the
-  per-directory comparison above is how to find it.
+- **Whether the drift guard ever fires again.** It should not, now that it waits for the journal and
+  baselines leave no gap. If `scan_log` shows "the recorded total had drifted" on any volume, there is
+  another cause, and the per-directory comparison and the journal replay above are how to find it.
 - **Scan cost with a game running.** Unchanged since Phase 2, and now the oldest open item in the
   file. The deferral log proves the scanner *stops* for a game; it has still never been measured
   *running* against one.
-- **Whether a 512 MB journal ends the recovery baselines.** The arithmetic and the tests say it
-  should. Twenty-two more days of `scan_log` is what would prove it - the same reading as this one,
-  taken again.
+- **Journal loss with a 512 MB journal.** None on C: or E: between 27 Sep and 26 Dec, though E: came
+  within 95 MB of it before catching up was made faster.
+- **The rest of what C: does not account for.** About 45 GB in December, of which the files above and
+  the page file are 7. The 364 directories a baseline cannot read hold some of it; nobody has
+  measured how much.
 - **What a 27 s write transaction does to API latency.** The WAL growth says the checkpointer
   notices. No endpoint was timed during one.
 - **`snapshot_top_files`.** Still schema-only, still the last unpopulated table.
