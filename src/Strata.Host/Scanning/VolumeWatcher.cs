@@ -189,6 +189,11 @@ internal sealed class VolumeWatcher : IDisposable
                 KindOf(decision.Reason));
         }
 
+        // Everything from here to the commit reads or writes a disk, on a thread that is ours. Short
+        // as it is, it runs four times an hour all day, and background mode was only ever entered by
+        // a baseline's workers.
+        using var quiet = settings.BackgroundIo ? new BackgroundIoScope() : null;
+
         var cursor = IncrementalRepository.GetCursor(connection, volumeId);
         var options = new Tier2Options { MaxRecordsPerTick = settings.MaxRecordsPerTick };
         var scanner = new Tier2Scanner(_journal, _metadata, options);
