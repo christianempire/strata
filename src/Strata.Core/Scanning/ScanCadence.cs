@@ -226,6 +226,7 @@ public sealed class ScanCadence
             // only thing that clears the counters.
             state.BusyRun = 0;
             state.BaselineRun = 0;
+            state.Run = 0;
             state.LastSuccessUtc = utcNow;
             state.NextDueUtc = utcNow + PaceFor(state, report, options);
 

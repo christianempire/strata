@@ -25,6 +25,19 @@ public sealed class ScanCadenceTests
     }
 
     [Fact]
+    public void A_tick_that_ran_ends_the_reported_run_of_deferrals()
+    {
+        var cadence = new ScanCadence();
+
+        cadence.Record("C:", TickReport.Deferred(DeferralKind.Busy), Start, Defaults);
+        cadence.Record("C:", TickReport.Deferred(DeferralKind.Busy), Start, Defaults);
+        Assert.Equal(2, Assert.Single(cadence.Snapshot()).ConsecutiveDeferrals);
+
+        cadence.Record("C:", TickReport.Complete, Start, Defaults);
+        Assert.Equal(0, Assert.Single(cadence.Snapshot()).ConsecutiveDeferrals);
+    }
+
+    [Fact]
     public void A_volume_that_just_ticked_is_not_due_again_until_the_interval_passes()
     {
         var cadence = new ScanCadence();
