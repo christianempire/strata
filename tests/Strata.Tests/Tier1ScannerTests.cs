@@ -120,6 +120,54 @@ public sealed class Tier1ScannerTests
         Assert.Equal(5_000_000, result.HardLinkBytesSaved);
     }
 
+    /// <summary>
+    /// However many workers classify files at once, each file has exactly one entry that counts.
+    /// </summary>
+    /// <remarks>
+    /// They used to share the array the answers were written to, so one worker could read another's.
+    /// A scan of E: with eight workers left 1,893 files counted nowhere and 8,883 counted twice.
+    /// </remarks>
+    [Fact]
+    public void EveryFileIsCountedExactlyOnceHoweverManyWorkersThereAre()
+    {
+        var fs = new FakeDirectoryEnumerator();
+
+        for (var dir = 0; dir < 400; dir++)
+        {
+            fs.AddDirectory($"d{dir}");
+        }
+
+        for (var dir = 0; dir < 400; dir++)
+        {
+            for (var file = 0; file < 40; file++)
+            {
+                // Every other file has a second link in the next directory along; the rest have one.
+                var id = 1_000_000L + (dir * 100) + file;
+                fs.AddFile($@"d{dir}\f{file}", 10, explicitId: id);
+
+                if (file % 2 == 0)
+                {
+                    fs.AddFile($@"d{(dir + 1) % 400}\link{file}", 10, explicitId: id);
+                }
+            }
+        }
+
+        for (var attempt = 0; attempt < 5; attempt++)
+        {
+            var sink = new RecordingSink();
+            var result = Scan(fs, new ScanOptions { DegreeOfParallelism = 8 }, sink);
+
+            var owners = sink.Records
+                .GroupBy(r => r.FileId)
+                .Select(links => links.Count(r => !r.IsHardLink))
+                .ToList();
+
+            Assert.Equal(400 * 40, owners.Count);
+            Assert.All(owners, count => Assert.Equal(1, count));
+            Assert.Equal(400 * 40 * 10, result.TotalBytes);
+        }
+    }
+
     [Fact]
     public void HardLinkDeduplicationCanBeTurnedOff()
     {

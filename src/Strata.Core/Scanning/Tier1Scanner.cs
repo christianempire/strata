@@ -158,12 +158,13 @@ public sealed class Tier1Scanner : IVolumeScanner
         var batch = new FileRecord[_options.WriteBatchSize];
         var batchCount = 0;
         var pendingIds = new List<long>(256);
+        var linkScratch = new bool[256];
 
         while (state.TryTake(out var pending))
         {
             try
             {
-                ProcessDirectory(state, pending, entries, pendingIds, batch, ref batchCount);
+                ProcessDirectory(state, pending, entries, pendingIds, ref linkScratch, batch, ref batchCount);
             }
             finally
             {
@@ -182,6 +183,7 @@ public sealed class Tier1Scanner : IVolumeScanner
         PendingDirectory pending,
         List<DirectoryEntry> entries,
         List<long> pendingIds,
+        ref bool[] linkScratch,
         FileRecord[] batch,
         ref int batchCount)
     {
@@ -214,7 +216,7 @@ public sealed class Tier1Scanner : IVolumeScanner
             pendingIds.Add(entry.FileId);
         }
 
-        var linkFlags = state.ClassifyHardLinks(pendingIds);
+        var linkFlags = state.ClassifyHardLinks(pendingIds, ref linkScratch);
 
         var fileIndex = 0;
 
@@ -349,8 +351,6 @@ public sealed class Tier1Scanner : IVolumeScanner
 
         private readonly Lock _seenLock = new();
 
-        private bool[] _linkScratch = new bool[256];
-
         /// <summary>
         /// Directories discovered but not yet finished. Completion cannot be detected by the queue
         /// being empty — mid-scan it is empty constantly, while workers are busy producing more work
@@ -448,27 +448,31 @@ public sealed class Tier1Scanner : IVolumeScanner
         /// A parallel array of flags, or null when deduplication is off. The array is scratch space
         /// reused across calls and is only valid until the next call on this worker.
         /// </returns>
-        internal bool[]? ClassifyHardLinks(List<long> fileIds)
+        /// <param name="scratch">
+        /// The calling worker's own. It was a field here once, shared by all of them, and a worker
+        /// reading its answers got whichever directory another had classified since.
+        /// </param>
+        internal bool[]? ClassifyHardLinks(List<long> fileIds, ref bool[] scratch)
         {
             if (_seenFileIds is null)
             {
                 return null;
             }
 
-            if (_linkScratch.Length < fileIds.Count)
+            if (scratch.Length < fileIds.Count)
             {
-                _linkScratch = new bool[Math.Max(fileIds.Count, _linkScratch.Length * 2)];
+                scratch = new bool[Math.Max(fileIds.Count, scratch.Length * 2)];
             }
 
             lock (_seenLock)
             {
                 for (var i = 0; i < fileIds.Count; i++)
                 {
-                    _linkScratch[i] = !_seenFileIds.Add(fileIds[i]);
+                    scratch[i] = !_seenFileIds.Add(fileIds[i]);
                 }
             }
 
-            return _linkScratch;
+            return scratch;
         }
 
         internal void RecordHardLink(long bytes)
