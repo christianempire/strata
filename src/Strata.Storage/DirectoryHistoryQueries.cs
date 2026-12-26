@@ -104,6 +104,36 @@ public static class DirectoryHistoryQueries
         return measured;
     }
 
+    /// <summary>Which of the named directories the current state of the volume does not have.</summary>
+    public static HashSet<long> NotRecorded(
+        SqliteConnection connection,
+        long volumeId,
+        IEnumerable<long> directoryIds)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentNullException.ThrowIfNull(directoryIds);
+
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT 1 FROM dir_totals WHERE volume_id = $v AND dir_id = $d;";
+        command.Parameters.AddWithValue("$v", volumeId);
+        command.Parameters.Add("$d", SqliteType.Integer);
+        command.Prepare();
+
+        var missing = new HashSet<long>();
+
+        foreach (var dirId in directoryIds)
+        {
+            command.Parameters["$d"].Value = dirId;
+
+            if (command.ExecuteScalar() is null)
+            {
+                missing.Add(dirId);
+            }
+        }
+
+        return missing;
+    }
+
     /// <summary>
     /// Loads named directories and every ancestor above them.
     /// </summary>

@@ -81,11 +81,18 @@ public static class HistoryTreeWalk
 
                 var measured = Measure(connection, volumeId, instantUtc, children.Select(c => c.Id));
 
+                // Measured as nothing, and not on the volume any more: a directory already deleted by
+                // then. An empty directory that still exists measures the same and is kept.
+                var gone = DirectoryHistoryQueries.NotRecorded(
+                    connection,
+                    volumeId,
+                    measured.Where(m => m.Value is { SubtreeBytes: 0, SubtreeFiles: 0 }).Select(m => m.Key));
+
                 // Largest first, and a directory with no measurement at or before the instant did
                 // not exist yet — dropped rather than shown as empty, which would be a different
                 // and wrong claim.
                 foreach (var child in children
-                    .Where(c => measured.ContainsKey(c.Id))
+                    .Where(c => measured.ContainsKey(c.Id) && !gone.Contains(c.Id))
                     .OrderByDescending(c => measured[c.Id].SubtreeBytes))
                 {
                     if (emitted >= limit)

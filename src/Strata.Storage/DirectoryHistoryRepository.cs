@@ -101,8 +101,10 @@ public static class DirectoryHistoryRepository
     }
 
     /// <summary>
-    /// Writes an opening row for every directory on the volume.
+    /// Writes an opening row for every directory on the volume, and a closing one for every
+    /// directory that is no longer on it.
     /// </summary>
+    /// <returns>How many opening rows were written.</returns>
     /// <remarks>
     /// Run after a baseline, which rebuilds <c>dir_totals</c> wholesale and so invalidates every
     /// <c>recorded_bytes</c> along with it.
@@ -111,6 +113,12 @@ public static class DirectoryHistoryRepository
     /// it can drill anywhere: a directory with no row at or before the time being viewed looks as
     /// though it did not exist, which for a small folder that simply never changed would be a lie.
     /// On C: that is 571k rows and about 15 MiB, once per baseline rather than once per tick.
+    /// </para>
+    /// <para>
+    /// A directory that has gone since the last baseline gets a closing row of zero. The tick that
+    /// sees a deletion writes one, but a directory whose deletion no tick saw is simply absent from
+    /// the new scan, and its last measurement went on answering for every later moment: 312,142 of
+    /// them on E:, so that a folder measuring 0.7 GB held 1,900 GB of subfolders.
     /// </para>
     /// </remarks>
     public static int WriteAnchor(
@@ -134,6 +142,27 @@ public static class DirectoryHistoryRepository
         insert.Parameters.AddWithValue("$t", ToUnixSeconds(takenUtc));
 
         var written = insert.ExecuteNonQuery();
+
+        // One seek into dir_totals per name, and one into the history for each name not found there.
+        using var close = connection.CreateCommand();
+        close.Transaction = transaction;
+        close.CommandText = """
+            INSERT OR REPLACE INTO dir_history
+                (volume_id, dir_id, taken_unix, subtree_bytes, subtree_files)
+            SELECT n.volume_id, n.dir_id, $t, 0, 0
+            FROM dir_names n
+            WHERE n.volume_id = $v
+              AND NOT EXISTS (SELECT 1 FROM dir_totals d
+                              WHERE d.volume_id = n.volume_id AND d.dir_id = n.dir_id)
+              AND (SELECT h.subtree_bytes <> 0 OR h.subtree_files <> 0
+                   FROM dir_history h
+                   WHERE h.volume_id = n.volume_id AND h.dir_id = n.dir_id
+                   ORDER BY h.taken_unix DESC LIMIT 1);
+            """;
+
+        close.Parameters.AddWithValue("$v", volumeId);
+        close.Parameters.AddWithValue("$t", ToUnixSeconds(takenUtc));
+        close.ExecuteNonQuery();
 
         using var mark = connection.CreateCommand();
         mark.Transaction = transaction;

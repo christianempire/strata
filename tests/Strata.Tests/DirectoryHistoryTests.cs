@@ -214,6 +214,70 @@ public sealed class DirectoryHistoryTests : IDisposable
     }
 
     /// <summary>
+    /// A directory whose deletion no tick saw is simply missing from the next baseline. Its history
+    /// has to end there, or its last size answers for every moment after it.
+    /// </summary>
+    [Fact]
+    public void ADirectoryMissingFromTheNextBaselineEndsItsHistoryAtZero()
+    {
+        WriteBaseline();
+
+        var withoutDocuments = Tree();
+        withoutDocuments.Remove(22);
+        WriteBaseline(withoutDocuments, At(60));
+
+        Assert.Equal(60 * GB, StateAt(59)[22].SubtreeBytes);
+        Assert.Equal(0, StateAt(60)[22].SubtreeBytes);
+        Assert.Equal(0, StateAt(60)[22].SubtreeFiles);
+
+        // Once is enough. A later baseline does not close it again.
+        var closed = Rows("SELECT COUNT(*) FROM dir_history WHERE dir_id = 22;");
+        WriteBaseline(withoutDocuments, At(120));
+        Assert.Equal(closed, Rows("SELECT COUNT(*) FROM dir_history WHERE dir_id = 22;"));
+    }
+
+    /// <summary>The Explorer's past view, which is where the directories that never ended showed up.</summary>
+    [Fact]
+    public async Task APastViewDoesNotListADirectoryThatWasAlreadyGone()
+    {
+        var tree = Tree();
+        tree[26] = new(26, 21, "empty");
+        WriteBaseline(tree);
+
+        tree.Remove(22);
+        WriteBaseline(tree, At(60));
+
+        Assert.Equal([22L, 26L], (await ChildrenAt(21, 30)).Order());
+
+        // The empty directory measures nothing too, and is still there.
+        Assert.Equal([26L], await ChildrenAt(21, 90));
+    }
+
+    /// <summary>Migration 009, on a database left as the old baselines left it.</summary>
+    [Fact]
+    public void TheMigrationClosesDirectoriesOldBaselinesLeftOpen()
+    {
+        WriteBaseline();
+
+        var withoutDocuments = Tree();
+        withoutDocuments.Remove(22);
+        WriteBaseline(withoutDocuments, At(60));
+        WriteBaseline(withoutDocuments, At(120));
+
+        Rows("DELETE FROM dir_history WHERE dir_id = 22 AND subtree_bytes = 0;");
+        Assert.Equal(60 * GB, StateAt(500)[22].SubtreeBytes);
+        var others = Rows("SELECT COUNT(*) FROM dir_history WHERE dir_id <> 22;");
+
+        Rows("DELETE FROM schema_migrations WHERE version = 9;");
+        _database.Migrate();
+
+        // Dated at the first baseline that did not find it, not at the latest.
+        Assert.Equal(60 * GB, StateAt(59)[22].SubtreeBytes);
+        Assert.Equal(0, StateAt(60)[22].SubtreeBytes);
+        Assert.Equal(others, Rows("SELECT COUNT(*) FROM dir_history WHERE dir_id <> 22;"));
+    }
+
+    /// <summary>
     /// A directory Tier 2 discovers is added to the name dimension as it is added to the totals.
     /// </summary>
     /// <remarks>
@@ -248,7 +312,26 @@ public sealed class DirectoryHistoryTests : IDisposable
         [25] = new(25, 24, "tiny") { OwnBytes = 1 * MB, OwnFileCount = 1 },
     };
 
-    private void WriteBaseline(Dictionary<long, DirectoryNode>? nodes = null)
+    private Dictionary<long, Strata.Core.Diffing.HistoryDiff.Measurement> StateAt(int minutes)
+        => DirectoryHistoryRepository.StateAt(_connection, _volumeId, At(minutes));
+
+    private async Task<List<long>> ChildrenAt(long dirId, int minutes)
+    {
+        var children = new List<long>();
+
+        await foreach (var node in HistoryTreeWalk.WalkAsync(
+            _connection, _volumeId, dirId, At(minutes), depth: 1, limit: 100, CancellationToken.None))
+        {
+            if (node.DirId != dirId)
+            {
+                children.Add(node.DirId);
+            }
+        }
+
+        return children;
+    }
+
+    private void WriteBaseline(Dictionary<long, DirectoryNode>? nodes = null, DateTime? takenUtc = null)
     {
         var rollup = RollupEngine.Compute(nodes ?? Tree(), RootDirId);
 
@@ -256,7 +339,7 @@ public sealed class DirectoryHistoryTests : IDisposable
         {
             Volume = Volume(),
             Tier = ScanTier.Full,
-            StartedUtc = At(0),
+            StartedUtc = takenUtc ?? At(0),
             Duration = TimeSpan.FromSeconds(3),
             Rollup = rollup,
             FileCount = rollup.TotalFileCount,
