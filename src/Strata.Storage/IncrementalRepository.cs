@@ -505,6 +505,10 @@ public static class IncrementalRepository
     /// handful of points whenever a baseline happened to run. Totals are read from the root of the
     /// maintained rollup, which is exactly why that rollup is kept incrementally - recomputing them
     /// would mean aggregating millions of rows on every tick.
+    /// <para>
+    /// The directory count comes from the root too, as a baseline's does. Counting the rows instead
+    /// read all 743,000 of C:'s on every tick, 0.8 s of each one whether or not anything had changed.
+    /// </para>
     /// </remarks>
     public static long CreateIncrementalSnapshot(
         SqliteConnection connection,
@@ -522,13 +526,9 @@ public static class IncrementalRepository
             INSERT INTO snapshots
                 (volume_id, taken_utc, scan_tier, duration_ms, total_bytes, total_on_disk,
                  free_bytes, file_count, dir_count)
-            SELECT $v, $t, 2, $d,
-                   COALESCE(MAX(CASE WHEN depth = 0 THEN subtree_bytes END), 0),
-                   COALESCE(MAX(CASE WHEN depth = 0 THEN subtree_on_disk END), 0),
-                   $f,
-                   COALESCE(MAX(CASE WHEN depth = 0 THEN subtree_files END), 0),
-                   COUNT(*)
-            FROM dir_totals WHERE volume_id = $v
+            SELECT $v, $t, 2, $d, subtree_bytes, subtree_on_disk, $f, subtree_files,
+                   subtree_dirs + 1
+            FROM dir_totals WHERE volume_id = $v AND depth = 0 AND parent_id = dir_id
             RETURNING id;
             """;
 
