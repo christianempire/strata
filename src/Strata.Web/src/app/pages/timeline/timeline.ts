@@ -20,6 +20,7 @@ import { otherSeriesColour, seriesColours } from '../../core/series';
 import { Shell, volumeKey, volumeName } from '../../core/state';
 import { KindChip } from '../../ui/kind-chip';
 import { PathCell } from '../../ui/path-cell';
+import { largestChange } from './headline';
 import {
   BytesPipe,
   DeltaBytesPipe,
@@ -184,10 +185,7 @@ export class Timeline {
       return null;
     }
 
-    const largest = feed.reduce<ChangeEvent | null>(
-      (best, e) => (best === null || Math.abs(e.deltaBytes) > Math.abs(best.deltaBytes) ? e : best),
-      null,
-    );
+    const largest = largestChange(feed, totals.net);
 
     return {
       net: totals.net,
@@ -198,11 +196,12 @@ export class Timeline {
       amount: bytes(Math.abs(totals.net)),
       since: stamp(this.window().from),
       topPath: largest ? largest.path : null,
-      topShare: largest ? bytes(Math.abs(largest.deltaBytes)) : null,
+      topShare: largest ? bytes(largest.bytes) : null,
+      topWithinNet: largest?.withinNet ?? false,
 
-      // Where the largest change went, or where it went from. Saying bytes "landed in" a directory
-      // that lost them is the same double negative one clause later.
-      topVerb: largest && largest.deltaBytes < 0 ? 'left' : 'landed in',
+      // The largest change is one in the direction of the net, so one sign settles both verbs.
+      topKind: totals.net >= 0 ? 'gain' : 'loss',
+      topVerb: totals.net >= 0 ? 'landed in' : 'left',
       empty: feed.length === 0,
     };
   });
