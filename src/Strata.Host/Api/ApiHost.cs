@@ -92,6 +92,9 @@ internal static partial class ApiHost
             AllowStatusCode404Response = true,
         });
 
+        // Ahead of everything that answers, the static files included.
+        app.Use(LocalRequests.Require);
+
         // A request body that will not parse never reaches the handler and never throws: minimal
         // API binding writes a bare 400 and stops. This fills in the body, so someone writing a
         // client gets a sentence rather than a blank response.
