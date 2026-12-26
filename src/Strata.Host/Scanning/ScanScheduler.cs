@@ -178,6 +178,9 @@ internal sealed partial class ScanScheduler : IHostedService, IDisposable
     /// </remarks>
     private DateTime _lastPruneUtc = DateTime.MinValue;
 
+    /// <summary>The retention pass under way, if one stopped before it finished.</summary>
+    private RetentionPass? _retention;
+
     internal ScanScheduler(StrataDatabase database, ILogger<ScanScheduler> logger)
     {
         _database = database;
@@ -331,16 +334,30 @@ internal sealed partial class ScanScheduler : IHostedService, IDisposable
     /// seconds — a prune on its own thread would eventually collide with a tick and fail one of
     /// them. Here they are serialised by construction and neither can wait on the other.
     /// <para>
-    /// Not gated. It is a bounded amount of work against a table already in the page cache, once a
-    /// day, and unlike a baseline there is no version of it that runs for minutes. Gating it would
-    /// mean a machine in use every evening never pruning at all.
+    /// Gated as a tick is, and stopped between slices when a game or a presentation comes up, to be
+    /// continued from there on a later cycle. It used to run regardless, as a bounded amount of work:
+    /// that was 2.4 s when it was measured and 40 s four months later. The gate is asked for a tick
+    /// rather than for a baseline because recent input is no reason to wait, and a machine in use
+    /// every evening would otherwise never prune at all.
     /// </para>
     /// </remarks>
     private void Prune(StrataSettings settings)
     {
         var now = DateTime.UtcNow;
 
-        if (!settings.RetentionEnabled || now - _lastPruneUtc < TimeSpan.FromDays(1))
+        if (!settings.RetentionEnabled)
+        {
+            _retention = null;
+            return;
+        }
+
+        if (_retention is null && now - _lastPruneUtc < TimeSpan.FromDays(1))
+        {
+            return;
+        }
+
+        // Not stamped when refused, so every cycle asks again until one is allowed.
+        if (!_gate.CanScan(ScanTier.Incremental).Allowed)
         {
             return;
         }
@@ -352,18 +369,30 @@ internal sealed partial class ScanScheduler : IHostedService, IDisposable
             // Stamped anyway, so a configuration that cannot be applied is complained about once a
             // day rather than once a cycle.
             _lastPruneUtc = now;
+            _retention = null;
             RetentionMisconfigured(string.Join(" ", tiers.Validate()));
 
             return;
         }
 
-        _lastPruneUtc = now;
+        if (_retention is null)
+        {
+            _lastPruneUtc = now;
+            _retention = new RetentionPass(tiers, now);
+        }
 
         try
         {
+            using var quiet = settings.BackgroundIo ? new BackgroundIoScope() : null;
             using var connection = _database.Open();
 
-            var result = RetentionRepository.Run(connection, tiers, now);
+            if (!_retention.Run(connection, MayContinuePruning))
+            {
+                return;
+            }
+
+            var result = _retention.Result;
+            _retention = null;
 
             RetentionFinished(
                 result.HistoryRemoved, result.ScanLogRemoved, result.Duration.TotalMilliseconds);
@@ -385,10 +414,23 @@ internal sealed partial class ScanScheduler : IHostedService, IDisposable
         }
         catch (Microsoft.Data.Sqlite.SqliteException ex)
         {
-            // A failed prune costs disk space, not correctness. It is not a reason to stop scanning.
+            // A failed prune costs disk space, not correctness. It is not a reason to stop scanning,
+            // and tomorrow's pass covers whatever this one did not.
+            _retention = null;
             RetentionFailed(ex);
         }
     }
+
+    /// <summary>Asked between slices of a retention pass, about ten times a second.</summary>
+    /// <remarks>
+    /// Only what must never wait stops it: a game or a presentation, shutting down, or a scan
+    /// somebody has just asked for. A busy CPU decides whether a pass starts, not whether it goes on;
+    /// a reading over a tenth of a second says nothing, and one thread in background mode yields.
+    /// </remarks>
+    private bool MayContinuePruning()
+        => !_stopping.IsCancellationRequested
+           && _requests.IsEmpty
+           && VolumeWatcher.KindOf(_gate.CanScan(ScanTier.Incremental).Reason) != DeferralKind.Presentation;
 
     /// <summary>The pacing and escalation rules, as this cycle's settings describe them.</summary>
     /// <remarks>

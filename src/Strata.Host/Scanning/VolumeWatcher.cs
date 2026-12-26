@@ -421,7 +421,7 @@ internal sealed class VolumeWatcher : IDisposable
     /// moment is worth protecting. A game on screen is not a bad moment, it is the case the whole
     /// resource budget exists for, and it is never overridden.
     /// </remarks>
-    private static DeferralKind KindOf(DeferralReason reason) => reason switch
+    internal static DeferralKind KindOf(DeferralReason reason) => reason switch
     {
         DeferralReason.Fullscreen or DeferralReason.Presenting => DeferralKind.Presentation,
         DeferralReason.CpuBusy or DeferralReason.UserActive => DeferralKind.Busy,

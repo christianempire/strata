@@ -258,6 +258,56 @@ public sealed class RetentionRepositoryTests : IDisposable
         Assert.Equal(after, Remaining(7));
     }
 
+    // --- A slice at a time. ---
+
+    [Fact]
+    public void A_pass_stopped_and_resumed_between_every_slice_ends_where_an_unbroken_one_does()
+    {
+        long[] dirs = [-7, 1, 2, 3, 4, 5];
+        var taken = Enumerable.Range(0, 400).Select(i => At(400) + i * 7_200L).ToArray();
+
+        foreach (var dir in dirs)
+        {
+            Write(dir, taken);
+        }
+
+        // 1,000 rows against 400 a directory, so slices end between directories, never inside one.
+        var pass = new RetentionPass(new RetentionTiers(), Now, sliceRows: 1_000);
+        var stops = 0;
+
+        while (!pass.Run(_connection, static () => false))
+        {
+            stops++;
+        }
+
+        Assert.True(stops > 1);
+        Assert.True(pass.Finished);
+
+        var expected = RetentionPolicy.Survivors(taken, RetentionHorizons.From(Now, new RetentionTiers()));
+
+        Assert.All(dirs, dir => Assert.Equal(expected, Remaining(dir)));
+        Assert.Equal(dirs.Length * (taken.Length - expected.Count), pass.Result.HistoryRemoved);
+    }
+
+    [Fact]
+    public void A_pass_told_to_stop_leaves_the_rest_untouched()
+    {
+        long[] taken = [At(10), At(10) + 900, At(10) + 1800];
+
+        Write(1, taken);
+        Write(2, taken);
+
+        // A slice of one row still takes the whole directory it lands in, and the one it ends on.
+        var pass = new RetentionPass(new RetentionTiers(), Now, sliceRows: 1);
+
+        Assert.False(pass.Run(_connection, static () => false));
+        Assert.Single(Remaining(1));
+        Assert.Equal(3, Remaining(2).Count);
+
+        Assert.True(pass.Run(_connection, static () => true));
+        Assert.Single(Remaining(2));
+    }
+
     // --- What it must not touch. ---
 
     [Fact]
