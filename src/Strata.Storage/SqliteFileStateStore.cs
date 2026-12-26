@@ -30,6 +30,11 @@ public sealed class SqliteFileStateStore : IFileStateStore, IDisposable
     private readonly SqliteCommand _addDir;
     private readonly SqliteCommand _addDirName;
     private readonly SqliteCommand _selectDir;
+    private readonly SqliteCommand _selectRoot;
+    private readonly SqliteCommand _selectChild;
+
+    /// <summary>Paths already walked, by the directory each led to. Dropped when one moves.</summary>
+    private readonly Dictionary<string, long> _directoriesByPath = new(StringComparer.Ordinal);
 
     private bool _disposed;
 
@@ -107,6 +112,15 @@ public sealed class SqliteFileStateStore : IFileStateStore, IDisposable
             SELECT parent_id, name, subtree_bytes, subtree_on_disk, subtree_files, subtree_dirs
             FROM dir_totals WHERE volume_id = $v AND dir_id = $d;
             """, Int("$d"));
+
+        _selectRoot = Prepare(transaction,
+            "SELECT dir_id FROM dir_totals WHERE volume_id = $v AND depth = 0 LIMIT 1;");
+
+        _selectChild = Prepare(transaction, """
+            SELECT dir_id FROM dir_totals INDEXED BY ix_dir_totals_parent
+            WHERE volume_id = $v AND parent_id = $p AND name = $n AND depth > 0
+            LIMIT 1;
+            """, Int("$p"), Text("$n"));
     }
 
     private static SqliteParameter Int(string name) => new(name, SqliteType.Integer);
@@ -193,6 +207,42 @@ public sealed class SqliteFileStateStore : IFileStateStore, IDisposable
         return _dirExists.ExecuteScalar() is not null;
     }
 
+    /// <remarks>
+    /// Walked a component at a time on the parent index, and remembered, because the files asked
+    /// about arrive hundreds to a directory.
+    /// </remarks>
+    public bool TryFindDirectory(string volumeRelativePath, out long directoryId)
+    {
+        ArgumentNullException.ThrowIfNull(volumeRelativePath);
+
+        if (_directoriesByPath.TryGetValue(volumeRelativePath, out directoryId))
+        {
+            return true;
+        }
+
+        if (_selectRoot.ExecuteScalar() is not long current)
+        {
+            return false;
+        }
+
+        foreach (var component in volumeRelativePath.Split('\\', StringSplitOptions.RemoveEmptyEntries))
+        {
+            _selectChild.Parameters["$p"].Value = current;
+            _selectChild.Parameters["$n"].Value = component;
+
+            if (_selectChild.ExecuteScalar() is not long child)
+            {
+                return false;
+            }
+
+            current = child;
+        }
+
+        _directoriesByPath[volumeRelativePath] = current;
+        directoryId = current;
+        return true;
+    }
+
     public void AddDirectory(long directoryId, long parentId, string name)
     {
         _addDir.Parameters["$d"].Value = directoryId;
@@ -261,6 +311,8 @@ public sealed class SqliteFileStateStore : IFileStateStore, IDisposable
         {
             return;
         }
+
+        _directoriesByPath.Clear();
 
         move.Parameters.AddWithValue("$d", directoryId);
         move.Parameters.AddWithValue("$p", parentId);
@@ -380,5 +432,7 @@ public sealed class SqliteFileStateStore : IFileStateStore, IDisposable
         _addDir.Dispose();
         _addDirName.Dispose();
         _selectDir.Dispose();
+        _selectRoot.Dispose();
+        _selectChild.Dispose();
     }
 }

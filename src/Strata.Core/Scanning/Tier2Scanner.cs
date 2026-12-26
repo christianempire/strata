@@ -128,6 +128,9 @@ public sealed class Tier2Scanner
     private List<long> _movedDirectories = [];
     private List<long> _removedDirectories = [];
 
+    /// <summary>Parents already found in the store this run, so each is looked up once.</summary>
+    private readonly HashSet<long> _recordedParents = [];
+
     public Tier2Scanner(IUsnJournal journal, IFileMetadataReader metadata, Tier2Options? options = null)
     {
         ArgumentNullException.ThrowIfNull(journal);
@@ -160,6 +163,7 @@ public sealed class Tier2Scanner
         _dirChanges = 0;
         _movedDirectories = [];
         _removedDirectories = [];
+        _recordedParents.Clear();
 
         // Coalesce first. A single file written in a loop produces hundreds of DATA_EXTEND records,
         // and reading its size once at the end is both cheaper and more correct than reading it
@@ -252,6 +256,33 @@ public sealed class Tier2Scanner
             // Gone. Its last recorded size is the correct final value: the journal cannot tell us
             // how big it was, and the filesystem no longer can either.
             return RemoveAll(known, store, deltas);
+        }
+
+        // The journal names the directory a record was about, which is not always where the file is.
+        // Installers create a file in a staging directory, link it into place and delete the staging
+        // link; read as one change, the last record names the directory that is already gone. 24,342
+        // files on C: were recorded that way, 5.3 GB that no total included. So where links are
+        // involved, or the directory named is not one we know, ask the filesystem.
+        var parentRecorded = IsRecorded(change.ParentId, store);
+
+        if (!parentRecorded || MayHaveLeftParent(change.Kind, current))
+        {
+            if (TryLocate(change.FileId, store, out var parentId, out var actualName))
+            {
+                change = change with
+                {
+                    ParentId = parentId,
+                    Name = actualName,
+                    Kind = change.Kind & ~UsnChangeKind.HardLinkChanged,
+                };
+            }
+            else if (!parentRecorded)
+            {
+                // Somewhere the tree does not reach: excluded from the scan, or not readable. A row
+                // there would be in no directory's total, so none is written, and what was recorded
+                // where the file used to be goes.
+                return current.HasMultipleLinks ? 0 : RemoveAll(known, store, deltas);
+            }
         }
 
         var name = ResolveName(change, known);
@@ -493,6 +524,67 @@ public sealed class Tier2Scanner
         }
 
         return 1;
+    }
+
+    private bool IsRecorded(long directoryId, IFileStateStore store)
+    {
+        if (_recordedParents.Contains(directoryId))
+        {
+            return true;
+        }
+
+        _storeClock.Start();
+        var recorded = store.DirectoryExists(directoryId);
+        _storeClock.Stop();
+
+        // Only a yes is kept. A directory not recorded yet may be recorded later in the same run.
+        if (recorded)
+        {
+            _recordedParents.Add(directoryId);
+        }
+
+        return recorded;
+    }
+
+    /// <summary>
+    /// Whether the directory the last record names may be one the file is no longer in.
+    /// </summary>
+    /// <remarks>
+    /// True once a link was involved, except for a plain link added to or removed from a file that
+    /// still has several: there the record names the link that changed, and that is what is wanted.
+    /// </remarks>
+    private static bool MayHaveLeftParent(UsnChangeKind kind, in FileMetadata current)
+        => (kind & UsnChangeKind.HardLinkChanged) != 0
+           && (!current.HasMultipleLinks || !IsLinkChangeOnly(kind));
+
+    /// <summary>Finds the recorded directory a file is in now, and its name there.</summary>
+    private bool TryLocate(long fileId, IFileStateStore store, out long parentId, out string name)
+    {
+        parentId = 0;
+        name = "";
+
+        if (_metadata is not IFilePathResolver resolver)
+        {
+            return false;
+        }
+
+        _metaClock.Start();
+        var resolved = resolver.TryGetPath(fileId, out var path);
+        _metaClock.Stop();
+
+        var separator = resolved ? path.LastIndexOf('\\') : -1;
+
+        if (separator < 0 || separator == path.Length - 1)
+        {
+            return false;
+        }
+
+        _storeClock.Start();
+        var found = store.TryFindDirectory(path[..separator], out parentId);
+        _storeClock.Stop();
+
+        name = path[(separator + 1)..];
+        return found;
     }
 
     private string ResolveName(CoalescedChange change, IReadOnlyList<StoredEntry> known)

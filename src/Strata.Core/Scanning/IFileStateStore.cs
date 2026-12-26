@@ -88,6 +88,9 @@ public interface IFileStateStore
     /// <summary>True when this directory is known, so a delta against it can be attributed.</summary>
     bool DirectoryExists(long directoryId);
 
+    /// <summary>The directory recorded at a path relative to the volume root, if there is one.</summary>
+    bool TryFindDirectory(string volumeRelativePath, out long directoryId);
+
     /// <summary>Records a directory discovered by Tier 2 that no baseline has seen.</summary>
     void AddDirectory(long directoryId, long parentId, string name);
 

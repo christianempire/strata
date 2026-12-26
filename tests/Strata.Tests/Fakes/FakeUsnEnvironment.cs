@@ -140,6 +140,27 @@ internal sealed class FakeFileStateStore : IFileStateStore
 
     public bool DirectoryExists(long directoryId) => _directories.ContainsKey(directoryId);
 
+    /// <summary>Walks names from the root, which is directory 5 here as in every test.</summary>
+    public bool TryFindDirectory(string volumeRelativePath, out long directoryId)
+    {
+        directoryId = 5;
+
+        foreach (var name in volumeRelativePath.Split('\\', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var parent = directoryId;
+            var child = _directories.FirstOrDefault(d => d.Value.ParentId == parent && d.Value.Name == name);
+
+            if (child.Value.Name is null)
+            {
+                return false;
+            }
+
+            directoryId = child.Key;
+        }
+
+        return true;
+    }
+
     public void AddDirectory(long directoryId, long parentId, string name)
         => _directories.TryAdd(directoryId, new StoredDirectory(parentId, name, 0, 0, 0, 0));
 

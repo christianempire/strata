@@ -550,6 +550,89 @@ public sealed class Tier2ScannerTests
         Assert.Equal(1 * MB, delta.OwnOnDiskDelta);
     }
 
+    /// <summary>
+    /// How Windows installs a driver, a Store app or a Defender update: the file is created in a
+    /// staging directory, linked into place, and the staging link removed. Read as one change, the
+    /// last record names the staging directory.
+    /// </summary>
+    [Fact]
+    public void AFileLinkedIntoPlaceFromAStagingDirectoryIsRecordedWhereItEndedUp()
+    {
+        const long Staging = 300;
+
+        var journal = new FakeUsnJournal()
+            .Add(Change(1, Staging, "", UsnChangeKind.Created))
+            .Add(Change(1, Dir, "", UsnChangeKind.HardLinkChanged))
+            .Add(Change(1, Staging, "", UsnChangeKind.HardLinkChanged));
+
+        var metadata = new FakeMetadataReader().Set(1, 32 * MB, path: @"\dir100\nv.cat");
+
+        // The staging directory came and went, so it was never recorded.
+        var store = new FakeFileStateStore().WithDirectory(Dir);
+
+        var result = Run(journal, metadata, store);
+
+        var entry = Assert.Single(store.Entries);
+        Assert.Equal((Dir, "nv.cat"), (entry.ParentId, entry.Name));
+        Assert.Equal(32 * MB, Assert.Single(result.Deltas).Value.OwnBytesDelta);
+        Assert.Equal(Dir, Assert.Single(result.Deltas).Key);
+    }
+
+    /// <summary>The same, with the staging copy already recorded by an earlier tick.</summary>
+    [Fact]
+    public void AFileWhoseRecordedLinkIsRemovedFollowsTheOneThatIsLeft()
+    {
+        var journal = new FakeUsnJournal()
+            .Add(Change(1, Dir, "", UsnChangeKind.HardLinkChanged))
+            .Add(Change(1, OtherDir, "", UsnChangeKind.HardLinkChanged));
+
+        var metadata = new FakeMetadataReader().Set(1, 32 * MB, path: @"\dir100\nv.cat");
+        var store = new FakeFileStateStore()
+            .WithDirectory(Dir)
+            .WithDirectory(OtherDir)
+            .WithEntry(new StoredEntry(OtherDir, "nv.cat", 1, 32 * MB, 32 * MB, false));
+
+        var result = Run(journal, metadata, store);
+
+        var entry = Assert.Single(store.Entries);
+        Assert.Equal(Dir, entry.ParentId);
+        Assert.False(entry.IsHardLink);
+        Assert.Equal(32 * MB, result.Deltas[Dir].OwnBytesDelta);
+        Assert.Equal(-32 * MB, result.Deltas[OtherDir].OwnBytesDelta);
+    }
+
+    /// <summary>
+    /// A file somewhere the tree does not reach is in no directory's total, so a row for it would
+    /// only make the files disagree with the totals.
+    /// </summary>
+    [Fact]
+    public void AFileInADirectoryThatIsNotRecordedLeavesNoRow()
+    {
+        var journal = new FakeUsnJournal().Add(Change(1, 999, "", UsnChangeKind.DataChanged));
+        var metadata = new FakeMetadataReader().Set(1, 32 * MB, path: @"\hidden\secret.bin");
+        var store = new FakeFileStateStore().WithDirectory(Dir);
+
+        var result = Run(journal, metadata, store);
+
+        Assert.Empty(store.Entries);
+        Assert.Empty(result.Deltas);
+    }
+
+    [Fact]
+    public void AFileMovedOutOfTheRecordedTreeLeavesTheTotals()
+    {
+        var journal = new FakeUsnJournal().Add(Change(1, 999, "", UsnChangeKind.RenamedTo));
+        var metadata = new FakeMetadataReader().Set(1, 32 * MB, path: @"\hidden\secret.bin");
+        var store = new FakeFileStateStore()
+            .WithDirectory(Dir)
+            .WithEntry(new StoredEntry(Dir, "secret.bin", 1, 32 * MB, 32 * MB, false));
+
+        var result = Run(journal, metadata, store);
+
+        Assert.Empty(store.Entries);
+        Assert.Equal(-32 * MB, result.Deltas[Dir].OwnBytesDelta);
+    }
+
     /// <summary>pagefile.sys changes and will not open. That does not make it deleted.</summary>
     [Fact]
     public void AFileThatWillNotOpenKeepsItsRecordedSize()
