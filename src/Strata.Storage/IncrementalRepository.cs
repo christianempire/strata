@@ -22,6 +22,9 @@ public readonly record struct RollupFanOut(
         new(0, new Dictionary<long, DirectoryDelta>());
 }
 
+/// <summary>What the last baseline of a volume recorded that later ticks still need.</summary>
+public readonly record struct BaselineMeasurement(long OnDisk, long FreeBytes, long InaccessibleCount);
+
 /// <summary>Persistence for the incremental path: cursors, rollup maintenance, and the events feed.</summary>
 public static class IncrementalRepository
 {
@@ -510,13 +513,18 @@ public static class IncrementalRepository
     /// read all 743,000 of C:'s on every tick, 0.8 s of each one whether or not anything had changed.
     /// </para>
     /// </remarks>
+    /// <param name="inaccessibleCount">
+    /// Directories the last baseline could not read. A tick reads none, so it can only repeat that
+    /// count; leaving it at zero had the Overview claim that everything was readable.
+    /// </param>
     public static long CreateIncrementalSnapshot(
         SqliteConnection connection,
         SqliteTransaction transaction,
         long volumeId,
         DateTime takenUtc,
         long durationMs,
-        long freeBytes)
+        long freeBytes,
+        long inaccessibleCount)
     {
         ArgumentNullException.ThrowIfNull(connection);
 
@@ -525,9 +533,9 @@ public static class IncrementalRepository
         command.CommandText = """
             INSERT INTO snapshots
                 (volume_id, taken_utc, scan_tier, duration_ms, total_bytes, total_on_disk,
-                 free_bytes, file_count, dir_count)
+                 free_bytes, file_count, dir_count, inaccessible_count)
             SELECT $v, $t, 2, $d, subtree_bytes, subtree_on_disk, $f, subtree_files,
-                   subtree_dirs + 1
+                   subtree_dirs + 1, $i
             FROM dir_totals WHERE volume_id = $v AND depth = 0 AND parent_id = dir_id
             RETURNING id;
             """;
@@ -536,6 +544,7 @@ public static class IncrementalRepository
         command.Parameters.AddWithValue("$t", takenUtc.ToString("O"));
         command.Parameters.AddWithValue("$d", durationMs);
         command.Parameters.AddWithValue("$f", freeBytes);
+        command.Parameters.AddWithValue("$i", inaccessibleCount);
 
         return Convert.ToInt64(
             command.ExecuteScalar() ?? throw new InvalidOperationException("Failed to record the tick."),
@@ -620,19 +629,19 @@ public static class IncrementalRepository
     }
 
     /// <summary>
-    /// Size on disk and free space as the most recent baseline measured them, or null with none.
+    /// What the most recent baseline measured, or null with none.
     /// </summary>
     /// <remarks>
     /// Read once per watcher rather than per tick, since a baseline replaces the watcher. Retention
     /// never thins <c>snapshots</c>, so the latest baseline is always still there.
     /// </remarks>
-    public static (long OnDisk, long FreeBytes)? LastBaseline(SqliteConnection connection, long volumeId)
+    public static BaselineMeasurement? LastBaseline(SqliteConnection connection, long volumeId)
     {
         ArgumentNullException.ThrowIfNull(connection);
 
         using var command = connection.CreateCommand();
         command.CommandText = """
-            SELECT total_on_disk, free_bytes FROM snapshots
+            SELECT total_on_disk, free_bytes, inaccessible_count FROM snapshots
             WHERE volume_id = $v AND scan_tier = $tier
             ORDER BY taken_utc DESC LIMIT 1;
             """;
@@ -641,7 +650,9 @@ public static class IncrementalRepository
 
         using var reader = command.ExecuteReader();
 
-        return reader.Read() ? (reader.GetInt64(0), reader.GetInt64(1)) : null;
+        return reader.Read()
+            ? new BaselineMeasurement(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2))
+            : null;
     }
 
     /// <summary>Size on disk recorded by one snapshot.</summary>

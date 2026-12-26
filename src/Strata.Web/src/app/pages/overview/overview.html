@@ -148,8 +148,9 @@
               hatched rather than folded into a directory.
 
               @if (card.unreadable > 0) {
-                <span class="mono">{{ card.unreadable | grouped }}</span> directories could not be
-                read without elevation, which is most of it; one elevated
+                <span class="mono">{{ card.unreadable | grouped }}</span>
+                {{ card.unreadable === 1 ? 'directory' : 'directories' }} could not be read without
+                elevation, and whatever is inside is part of it; one elevated
                 <span class="mono">strata scan</span> closes that part. Strata does not stay
                 elevated.
               } @else {

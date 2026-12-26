@@ -123,7 +123,7 @@ internal sealed class VolumeWatcher : IDisposable
     private Dictionary<long, DirectoryNode>? _tree;
 
     /// <summary>What the last baseline measured, read once: a baseline replaces the watcher.</summary>
-    private (long OnDisk, long FreeBytes)? _baseline;
+    private BaselineMeasurement? _baseline;
     private bool _baselineRead;
 
     internal VolumeWatcher(VolumeIdentity volume, StrataDatabase database)
@@ -258,7 +258,7 @@ internal sealed class VolumeWatcher : IDisposable
         // wherever a baseline happened to run. Events hang off it.
         var snapshotId = IncrementalRepository.CreateIncrementalSnapshot(
             connection, transaction, volumeId, DateTime.UtcNow,
-            (long)clock.Elapsed.TotalMilliseconds, Volume.FreeBytes);
+            (long)clock.Elapsed.TotalMilliseconds, Volume.FreeBytes, _baseline?.InaccessibleCount ?? 0);
 
         // Only the directories the rollup just touched can have drifted, so only those are
         // considered — everything else on the volume is unchanged by definition and costs nothing

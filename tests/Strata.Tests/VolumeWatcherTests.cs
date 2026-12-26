@@ -75,6 +75,22 @@ public sealed class VolumeWatcherTests : IDisposable
         Assert.Equal(256 * 1024, Scalar("SELECT COALESCE(SUM(logical_size), 0) FROM files;"));
     }
 
+    /// <summary>
+    /// A tick reads no directories, so it repeats what the last baseline could not. Recording none
+    /// had the Overview say that nothing was unreadable on a volume with 364 that were.
+    /// </summary>
+    [Fact]
+    public void ATickRepeatsHowManyDirectoriesTheBaselineCouldNotRead()
+    {
+        WriteBaseline(inaccessible: 364);
+
+        var journal = new FakeCircularJournal { Capacity = 1_000 };
+        SaveCursor(Position(journal));
+
+        Assert.True(Tick(journal, new StrataSettings()).Ran);
+        Assert.Equal(364, Scalar("SELECT inaccessible_count FROM snapshots WHERE scan_tier = 2;"));
+    }
+
     [Fact]
     public void ATickAfterAnUnfinishedBaselineChangesNothingAndAsksForAnother()
     {
