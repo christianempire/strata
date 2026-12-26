@@ -20,8 +20,8 @@ public sealed record StrataSettings
     public double CpuThresholdPercent { get; init; } = 70;
 
     /// <summary>
-    /// Journal records processed in one tick before the cursor is persisted and the rest left for
-    /// the next one.
+    /// Journal records taken in one read. A tick reads again only while it has time left for it, see
+    /// <c>Tier2Options.MayReadAgain</c>, and leaves the rest for the next one.
     /// </summary>
     /// <remarks>
     /// Draining a several-hundred-thousand record backlog in one go is the stall the whole design
@@ -35,7 +35,7 @@ public sealed record StrataSettings
     /// resume from. See the incident in docs/MEASUREMENTS.md.
     /// </para>
     /// <para>
-    /// Two things now stop that: a tick that hits this cap comes back at
+    /// Three things now stop that: a tick that finishes a read quickly takes several; a tick that hits this cap comes back at
     /// <see cref="CatchUpIntervalSeconds"/> instead of the full interval, so catching up can
     /// actually win; and a journal that has been trimmed past us escalates to an automatic baseline
     /// rather than deferring forever.

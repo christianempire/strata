@@ -37,6 +37,9 @@ internal sealed record TickOutcome
 
     internal int RecordsRead { get; init; }
 
+    /// <summary>How many times the journal was read. More than one only while catching up.</summary>
+    internal int JournalReads { get; init; }
+
     internal int MetadataReads { get; init; }
 
     internal int DirectoryChanges { get; init; }
@@ -106,8 +109,8 @@ internal sealed record TickOutcome
 internal sealed class VolumeWatcher : IDisposable
 {
     private readonly StrataDatabase _database;
-    private readonly Win32UsnJournal _journal;
-    private readonly Win32FileMetadataReader _metadata;
+    private readonly IUsnJournal _journal;
+    private readonly IFileMetadataReader _metadata;
 
     /// <summary>
     /// The directory tree, loaded once and kept.
@@ -124,11 +127,18 @@ internal sealed class VolumeWatcher : IDisposable
     private bool _baselineRead;
 
     internal VolumeWatcher(VolumeIdentity volume, StrataDatabase database)
+        : this(volume, database, new Win32UsnJournal(volume), new Win32FileMetadataReader(volume))
+    {
+    }
+
+    /// <summary>Takes the journal and the metadata reads, so a tick can be tested without a volume.</summary>
+    internal VolumeWatcher(
+        VolumeIdentity volume, StrataDatabase database, IUsnJournal journal, IFileMetadataReader metadata)
     {
         Volume = volume;
         _database = database;
-        _journal = new Win32UsnJournal(volume);
-        _metadata = new Win32FileMetadataReader(volume);
+        _journal = journal;
+        _metadata = metadata;
     }
 
     /// <summary>
@@ -180,34 +190,64 @@ internal sealed class VolumeWatcher : IDisposable
         }
 
         var cursor = IncrementalRepository.GetCursor(connection, volumeId);
-        var scanner = new Tier2Scanner(_journal, _metadata, new Tier2Options
-        {
-            MaxRecordsPerTick = settings.MaxRecordsPerTick,
-        });
+        var options = new Tier2Options { MaxRecordsPerTick = settings.MaxRecordsPerTick };
+        var scanner = new Tier2Scanner(_journal, _metadata, options);
 
         var clock = Stopwatch.StartNew();
 
         using var transaction = connection.BeginTransaction();
         using var store = new SqliteFileStateStore(connection, volumeId, transaction);
 
-        var result = scanner.Run(cursor, store);
+        var work = new TickWork();
+        var rollupMs = 0L;
+        var catchingUp = false;
+        var readClock = new Stopwatch();
 
-        if (result.Status != UsnReadStatus.Ok)
+        do
         {
-            transaction.Rollback();
-            return TickOutcome.Skipped(ScanTier.Incremental, Explain(result), result.Deferral);
+            readClock.Restart();
+
+            var result = scanner.Run(cursor, store);
+
+            if (result.Status != UsnReadStatus.Ok)
+            {
+                if (work.Reads == 0)
+                {
+                    transaction.Rollback();
+                    return TickOutcome.Skipped(ScanTier.Incremental, Explain(result), result.Deferral);
+                }
+
+                // The reads before this one are good, and so is the position they reached. The next
+                // tick starts there and reports whatever is wrong.
+                break;
+            }
+
+            cursor = result.Cursor;
+            catchingUp = result.CatchingUp;
+
+            var phase = Stopwatch.StartNew();
+            var fanOut = IncrementalRepository.ApplyDeltas(connection, transaction, volumeId, result.Deltas);
+
+            // Before the removals, while every directory this read touched can still be named.
+            FollowTree(connection, transaction, volumeId, result);
+
+            // After the deltas, never before: the files a deleted directory held were deleted in this
+            // read too, and their deletions needed the directory in place to reach its ancestors.
+            var removal = IncrementalRepository.RemoveDirectories(
+                connection, transaction, volumeId, result.RemovedDirectories, DateTime.UtcNow);
+
+            rollupMs += phase.ElapsedMilliseconds;
+            work.Add(result, fanOut, removal);
         }
+        while (options.MayReadAgain(catchingUp, clock.Elapsed, readClock.Elapsed));
 
-        var phase = Stopwatch.StartNew();
-        var fanOut = IncrementalRepository.ApplyDeltas(connection, transaction, volumeId, result.Deltas);
+        var recording = Stopwatch.StartNew();
 
-        // After the deltas, never before: the files a deleted directory held were deleted in this
-        // tick too, and their deletions needed the directory in place to reach its ancestors.
-        var removal = IncrementalRepository.RemoveDirectories(
-            connection, transaction, volumeId, result.RemovedDirectories, DateTime.UtcNow);
-
-        var rollupMs = phase.ElapsedMilliseconds;
-        phase.Restart();
+        if (!_baselineRead)
+        {
+            _baseline = IncrementalRepository.LastBaseline(connection, volumeId);
+            _baselineRead = true;
+        }
 
         // Every tick is a snapshot, so the timeline is a continuous series rather than a few points
         // wherever a baseline happened to run. Events hang off it.
@@ -220,13 +260,13 @@ internal sealed class VolumeWatcher : IDisposable
         // to skip. This is what replaced writing all 5,740 qualifying directories every tick.
         var historyRows = DirectoryHistoryRepository.Record(
             connection, transaction, volumeId, DateTime.UtcNow,
-            fanOut.Touched.Keys.Concat(removal.Touched.Keys).Distinct(),
+            work.Touched,
             settings.HistoryBandBytes);
 
-        var historyMs = phase.ElapsedMilliseconds;
+        var historyMs = recording.ElapsedMilliseconds;
 
-        phase.Restart();
-        var changes = Attribute(connection, transaction, volumeId, result, settings);
+        recording.Restart();
+        var changes = Attribute(work.Deltas, settings);
 
         if (changes.Count > 0)
         {
@@ -234,10 +274,10 @@ internal sealed class VolumeWatcher : IDisposable
                 connection, transaction, volumeId, snapshotId, DateTime.UtcNow, changes);
         }
 
-        var eventMs = phase.ElapsedMilliseconds;
+        var eventMs = recording.ElapsedMilliseconds;
 
         // Out of the cached tree only now, so this tick's attribution could still name them.
-        foreach (var dirId in result.RemovedDirectories)
+        foreach (var dirId in work.RemovedDirectories)
         {
             _tree?.Remove(dirId);
         }
@@ -245,13 +285,13 @@ internal sealed class VolumeWatcher : IDisposable
         // The cursor is committed with the data it describes. Committing it separately would let a
         // crash between the two skip those records permanently, which corrupts history with no
         // error to notice.
-        IncrementalRepository.SaveCursor(connection, transaction, volumeId, result.Cursor);
+        IncrementalRepository.SaveCursor(connection, transaction, volumeId, cursor);
 
         var overcount = Overcount(connection, transaction, volumeId, snapshotId);
 
-        phase.Restart();
+        recording.Restart();
         transaction.Commit();
-        var commitMs = phase.ElapsedMilliseconds;
+        var commitMs = recording.ElapsedMilliseconds;
 
         clock.Stop();
 
@@ -259,18 +299,19 @@ internal sealed class VolumeWatcher : IDisposable
         {
             Tier = ScanTier.Incremental,
             Ran = true,
-            RecordsRead = result.RecordsRead,
-            MetadataReads = result.MetadataReads,
-            DirectoryChanges = result.DirectoryChanges,
-            CatchingUp = result.CatchingUp,
+            RecordsRead = work.RecordsRead,
+            JournalReads = work.Reads,
+            MetadataReads = work.MetadataReads,
+            DirectoryChanges = work.DirectoryChanges,
+            CatchingUp = catchingUp,
             Duration = clock.Elapsed,
-            JournalRead = result.JournalReadDuration,
-            Apply = result.ApplyDuration,
-            Metadata = result.MetadataDuration,
-            Store = result.StoreDuration,
+            JournalRead = work.JournalRead,
+            Apply = work.Apply,
+            Metadata = work.Metadata,
+            Store = work.Store,
             RollupMs = rollupMs,
-            RollupFanOut = fanOut.Touched,
-            Seeds = result.Deltas,
+            RollupFanOut = work.FanOut,
+            Seeds = work.Deltas,
             HistoryMs = historyMs,
             HistoryRows = historyRows,
             EventMs = eventMs,
@@ -283,12 +324,6 @@ internal sealed class VolumeWatcher : IDisposable
     /// <summary>How far this tick's recorded total has drifted above the volume since the baseline.</summary>
     private long? Overcount(SqliteConnection connection, SqliteTransaction transaction, long volumeId, long snapshotId)
     {
-        if (!_baselineRead)
-        {
-            _baseline = IncrementalRepository.LastBaseline(connection, volumeId);
-            _baselineRead = true;
-        }
-
         if (_baseline is not { } baseline || Volume.TotalBytes <= 0)
         {
             return null;
@@ -301,24 +336,26 @@ internal sealed class VolumeWatcher : IDisposable
             Volume.TotalBytes - baseline.FreeBytes);
     }
 
-    /// <summary>Turns this tick's deltas into the rows the events feed shows.</summary>
-    private IReadOnlyList<AttributedChange> Attribute(
-        SqliteConnection connection,
-        SqliteTransaction transaction,
-        long volumeId,
-        Tier2Result result,
-        StrataSettings settings)
+    /// <summary>
+    /// Brings the cached directory tree up to what the store holds after one read of the journal.
+    /// </summary>
+    /// <remarks>
+    /// After each read rather than once a tick, and before that read's removals are applied: a
+    /// directory created in one read and deleted in the next is gone from the store by the end.
+    /// </remarks>
+    private void FollowTree(
+        SqliteConnection connection, SqliteTransaction transaction, long volumeId, Tier2Result result)
     {
         if (result.Deltas.Count == 0 && result.MovedDirectories.Count == 0)
         {
-            return [];
+            return;
         }
 
         var tree = _tree ??= IncrementalRepository.LoadDirectoryTree(connection, volumeId);
 
         if (tree.Count == 0)
         {
-            return [];
+            return;
         }
 
         // A moved directory's cached node still has its old parent and name. Dropping it lets it be
@@ -335,8 +372,13 @@ internal sealed class VolumeWatcher : IDisposable
         // a fresh game install visible in the feed instead of only in the totals.
         IncrementalRepository.AddMissingNodes(
             connection, transaction, volumeId, tree, result.Deltas.Keys.Concat(result.MovedDirectories));
+    }
 
-        if (result.Deltas.Count == 0)
+    /// <summary>Turns this tick's deltas into the rows the events feed shows.</summary>
+    private IReadOnlyList<AttributedChange> Attribute(
+        IReadOnlyDictionary<long, DirectoryDelta> deltas, StrataSettings settings)
+    {
+        if (deltas.Count == 0 || _tree is not { Count: > 0 } tree)
         {
             return [];
         }
@@ -352,7 +394,7 @@ internal sealed class VolumeWatcher : IDisposable
         // should still appear in totals and in the treemap. It is noise in the change log, not a lie
         // in the accounting.
         var reportable = PathExclusions.Filter(
-            result.Deltas, tree, prefix, Exclusions.ForEvents(settings));
+            deltas, tree, prefix, Exclusions.ForEvents(settings));
 
         if (reportable.Count == 0)
         {
@@ -398,7 +440,69 @@ internal sealed class VolumeWatcher : IDisposable
 
     public void Dispose()
     {
-        _journal.Dispose();
-        _metadata.Dispose();
+        (_journal as IDisposable)?.Dispose();
+        (_metadata as IDisposable)?.Dispose();
+    }
+
+    /// <summary>What every read of the journal in one tick added up to.</summary>
+    private sealed class TickWork
+    {
+        private readonly Dictionary<long, DirectoryDelta> _deltas = [];
+        private readonly Dictionary<long, DirectoryDelta> _fanOut = [];
+        private readonly HashSet<long> _touched = [];
+
+        internal IReadOnlyDictionary<long, DirectoryDelta> Deltas => _deltas;
+
+        internal IReadOnlyDictionary<long, DirectoryDelta> FanOut => _fanOut;
+
+        /// <summary>Every directory whose subtree total moved, by a change or by a removal.</summary>
+        internal IReadOnlyCollection<long> Touched => _touched;
+
+        internal List<long> RemovedDirectories { get; } = [];
+
+        internal int Reads { get; private set; }
+
+        internal int RecordsRead { get; private set; }
+
+        internal int MetadataReads { get; private set; }
+
+        internal int DirectoryChanges { get; private set; }
+
+        internal TimeSpan JournalRead { get; private set; }
+
+        internal TimeSpan Apply { get; private set; }
+
+        internal TimeSpan Metadata { get; private set; }
+
+        internal TimeSpan Store { get; private set; }
+
+        internal void Add(Tier2Result result, RollupFanOut fanOut, RollupFanOut removal)
+        {
+            Merge(_deltas, result.Deltas);
+            Merge(_fanOut, fanOut.Touched);
+
+            _touched.UnionWith(fanOut.Touched.Keys);
+            _touched.UnionWith(removal.Touched.Keys);
+
+            RemovedDirectories.AddRange(result.RemovedDirectories);
+
+            Reads++;
+            RecordsRead += result.RecordsRead;
+            MetadataReads += result.MetadataReads;
+            DirectoryChanges += result.DirectoryChanges;
+            JournalRead += result.JournalReadDuration;
+            Apply += result.ApplyDuration;
+            Metadata += result.MetadataDuration;
+            Store += result.StoreDuration;
+        }
+
+        private static void Merge(
+            Dictionary<long, DirectoryDelta> into, IReadOnlyDictionary<long, DirectoryDelta> from)
+        {
+            foreach (var (dirId, delta) in from)
+            {
+                into[dirId] = into.TryGetValue(dirId, out var existing) ? existing + delta : delta;
+            }
+        }
     }
 }

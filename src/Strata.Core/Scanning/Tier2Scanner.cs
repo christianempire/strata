@@ -7,13 +7,14 @@ namespace Strata.Core.Scanning;
 public sealed record Tier2Options
 {
     /// <summary>
-    /// Ceiling on journal records processed in one tick.
+    /// Ceiling on journal records taken in one read of the journal.
     /// </summary>
     /// <remarks>
     /// The brief sets a hard budget of two seconds for the common case but does not say what happens
     /// when a game install or a component-store servicing produces several hundred thousand records
     /// at once. Draining that synchronously is exactly the stall the whole design exists to avoid,
-    /// so a tick takes a bounded bite, persists the cursor there, and continues next tick.
+    /// so a tick takes a bounded bite, and another only while <see cref="MayReadAgain"/> says there
+    /// is time left in its budget. Whatever is left after that waits for the next tick.
     /// <para>
     /// Falling behind is safe only for as long as the journal still holds the cursor's position. It
     /// is a fixed-size circular buffer — 32 MiB on this machine's C: — and once it wraps past us
@@ -23,8 +24,26 @@ public sealed record Tier2Options
     /// </remarks>
     public int MaxRecordsPerTick { get; init; } = 50_000;
 
-    /// <summary>Budget for the common case. Exceeding it is logged, not enforced mid-tick.</summary>
+    /// <summary>
+    /// How long a tick should take. Decides whether to read again; a single read that exceeds it is
+    /// logged, not cut short.
+    /// </summary>
     public TimeSpan Budget { get; init; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// Whether a tick that left records behind has time to go back for more.
+    /// </summary>
+    /// <remarks>
+    /// A tick used to stop at one read however quick it was. On E: a read of 50,000 records takes
+    /// about 0.3 s, so a tick a minute spent 0.5% of its time draining a journal that was 424 MB
+    /// behind in 512 MB, and the volume came within minutes of losing its place.
+    /// <para>
+    /// Twice the last read has to fit: once for the next read, and once for recording what the tick
+    /// found, which happens after the last of them.
+    /// </para>
+    /// </remarks>
+    public bool MayReadAgain(bool catchingUp, TimeSpan elapsed, TimeSpan lastRead)
+        => catchingUp && elapsed + (2 * lastRead) <= Budget;
 }
 
 /// <summary>What one incremental tick did.</summary>

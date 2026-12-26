@@ -658,6 +658,18 @@ public sealed class Tier2ScannerTests
         Assert.Equal(700 * MB, result.Deltas[OtherDir].OwnBytesDelta);
     }
 
+    [Theory]
+    [InlineData(true, 300, 300, true)]
+    [InlineData(true, 1_400, 300, true)]
+    [InlineData(true, 1_401, 300, false)] // the read would fit, recording what it found would not
+    [InlineData(true, 2_500, 2_500, false)]
+    [InlineData(false, 300, 300, false)] // nothing left to read
+    public void ATickReadsAgainOnlyWhileItsBudgetHasRoom(bool behind, int elapsedMs, int readMs, bool again)
+    {
+        Assert.Equal(again, new Tier2Options().MayReadAgain(
+            behind, TimeSpan.FromMilliseconds(elapsedMs), TimeSpan.FromMilliseconds(readMs)));
+    }
+
     /// <summary>pagefile.sys changes and will not open. That does not make it deleted.</summary>
     [Fact]
     public void AFileThatWillNotOpenKeepsItsRecordedSize()

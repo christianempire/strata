@@ -58,7 +58,8 @@
               <div class="knob-label">
                 <span>Interval while catching up</span>
                 <span class="faint mono">
-                  {{ (s.maxRecordsPerTick / s.catchUpIntervalSeconds).toFixed(0) }} records/s drained
+                  at least {{ (s.maxRecordsPerTick / s.catchUpIntervalSeconds).toFixed(0) }}
+                  records/s drained
                 </span>
               </div>
               <div class="btn-group">
@@ -75,10 +76,12 @@
               <div class="knob-note faint">
                 Applies only to a volume whose last tick hit the
                 <span class="mono">{{ s.maxRecordsPerTick | grouped }}</span>-record cap, and only
-                until it is caught up. The change journal is a fixed-size circular buffer, so a
+                until it is caught up. A tick takes several reads of that size while they fit in two
+                seconds. The change journal is a fixed-size circular buffer, so a
                 volume that drains slower than it writes eventually loses the records it has not
                 read. At the {{ (86400 / s.intervalSeconds).toFixed(0) }}-tick day above, that works
-                out at {{ (s.maxRecordsPerTick / s.intervalSeconds).toFixed(0) }} records a second.
+                out at {{ (s.maxRecordsPerTick / s.intervalSeconds).toFixed(0) }} records a second
+                for each read.
               </div>
             </div>
 
