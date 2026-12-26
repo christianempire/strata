@@ -633,6 +633,31 @@ public sealed class Tier2ScannerTests
         Assert.Equal(-32 * MB, result.Deltas[Dir].OwnBytesDelta);
     }
 
+    /// <summary>
+    /// A baseline that reads a file's old directory, then its new one, records it twice and takes the
+    /// second for a hardlink. The tick that replays the move must leave one entry that owns the bytes.
+    /// </summary>
+    [Fact]
+    public void AFileABaselineCaughtMidMoveKeepsItsBytes()
+    {
+        var journal = new FakeUsnJournal()
+            .Add(Change(1, Dir, "movie.mkv", UsnChangeKind.RenamedFrom))
+            .Add(Change(1, OtherDir, "movie.mkv", UsnChangeKind.RenamedTo));
+
+        var metadata = new FakeMetadataReader().Set(1, 700 * MB);
+        var store = new FakeFileStateStore()
+            .WithDirectory(Dir)
+            .WithDirectory(OtherDir)
+            .WithEntry(new StoredEntry(Dir, "movie.mkv", 1, 700 * MB, 700 * MB, false))
+            .WithEntry(new StoredEntry(OtherDir, "movie.mkv", 1, 700 * MB, 700 * MB, IsHardLink: true));
+
+        var result = Run(journal, metadata, store);
+
+        Assert.False(Assert.Single(store.Entries).IsHardLink);
+        Assert.Equal(0, result.Deltas.Values.Sum(d => d.OwnBytesDelta));
+        Assert.Equal(700 * MB, result.Deltas[OtherDir].OwnBytesDelta);
+    }
+
     /// <summary>pagefile.sys changes and will not open. That does not make it deleted.</summary>
     [Fact]
     public void AFileThatWillNotOpenKeepsItsRecordedSize()

@@ -507,6 +507,12 @@ internal sealed partial class ScanScheduler : IHostedService, IDisposable
                         request.Volume.GuidPath, ReportOf(outcome), DateTime.UtcNow, cadence);
                 }
             }
+            catch (OperationCanceledException) when (_stopping.IsCancellationRequested)
+            {
+                // Strata is closing partway through a baseline. The cursor it left behind makes the
+                // next run start the baseline over.
+                return;
+            }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
                                        or Microsoft.Data.Sqlite.SqliteException)
             {
@@ -584,9 +590,9 @@ internal sealed partial class ScanScheduler : IHostedService, IDisposable
         // describes the previous scan.
         Forget(volume);
 
-        // And it cleared the journal cursor, so the volume is no longer stuck. Its next tick is one
-        // ordinary interval away rather than immediate: nothing has changed in the seconds since the
-        // scan that finished reading the whole volume.
+        // And it moved the journal cursor to where the journal stood when the scan began, so the
+        // volume is no longer stuck. Its next tick is one ordinary interval away rather than
+        // immediate, and reads everything that has changed since then.
         Remember(volume, "");
         _cadence.Reset(volume.GuidPath, DateTime.UtcNow, cadence);
     }
@@ -609,6 +615,10 @@ internal sealed partial class ScanScheduler : IHostedService, IDisposable
             try
             {
                 TickVolume(WatcherFor(volume), settings, cadence);
+            }
+            catch (OperationCanceledException) when (_stopping.IsCancellationRequested)
+            {
+                return;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
                                        or Microsoft.Data.Sqlite.SqliteException)

@@ -368,10 +368,14 @@ public sealed class Tier2Scanner
         // Exactly one entry per file owns its bytes; further links count zero, so directory rollups
         // sum to the volume total rather than counting shared extents once per link. Ownership is
         // decided against entries that survive this tick, not against ones just removed as stale -
-        // getting that wrong made a renamed file look like a hardlink to its own former self.
-        var ownsBytes = previous is not null
-            ? !previous.Value.IsHardLink
-            : !elsewhere.Any(static e => !e.IsHardLink);
+        // getting that wrong made a renamed file look like a hardlink to its own former self. A file
+        // with one link owns its bytes there whatever was recorded before: the entry that owned them
+        // may be one just removed as stale, which is how a baseline that caught a file mid-move, and
+        // so recorded it twice, would have lost it.
+        var ownsBytes = !current.HasMultipleLinks
+            || (previous is not null
+                ? !previous.Value.IsHardLink
+                : !elsewhere.Any(static e => !e.IsHardLink));
 
         var updated = new StoredEntry(
             change.ParentId,

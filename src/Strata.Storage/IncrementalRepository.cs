@@ -594,7 +594,9 @@ public static class IncrementalRepository
     /// Forgets where the journal had been read up to, so the next tick starts from wherever it is now.
     /// </summary>
     /// <remarks>
-    /// Belongs with every baseline, and its absence was a trap with no way out. A journal that has
+    /// What a baseline falls back to when there is no journal position from before it to resume at,
+    /// see <see cref="UsnJournalState.ResumeAfterBaseline"/>. Clearing or replacing the old cursor
+    /// belongs with every baseline, and its absence was a trap with no way out. A journal that has
     /// been reset or has wrapped past the stored cursor makes the tick report
     /// <c>JournalInvalidated</c>, whose remedy is "a full baseline is needed" — but a baseline only
     /// set <c>baseline_utc</c> and left the dead cursor in place, so the next tick failed the same
@@ -603,9 +605,8 @@ public static class IncrementalRepository
     /// <para>
     /// Deleting the row rather than writing a new one is deliberate: an absent cursor is already the
     /// documented "start fresh" signal, and <c>Win32UsnJournal.Read</c> begins at the journal's
-    /// current position when it sees one. The cost is that changes made between the baseline and the
-    /// first tick are not in the change feed — they are in the baseline's own totals, and the
-    /// alternative is a hole in history, which this project treats as the worse failure.
+    /// current position when it sees one. The cost is that changes made between the scan reading a
+    /// directory and the first tick are read by neither.
     /// </para>
     /// </remarks>
     public static void ResetCursor(SqliteConnection connection, long volumeId)

@@ -310,6 +310,51 @@ public sealed class JournalRecoveryTests
         Assert.Equal(1, baselines);
     }
 
+    // --- What a baseline hands over to the first tick. ---
+
+    [Fact]
+    public void The_first_tick_after_a_baseline_reads_what_changed_while_it_ran_and_since()
+    {
+        var journal = new FakeCircularJournal { Capacity = Capacity };
+        journal.Churn(1_000);
+
+        var before = journal.TryGetState();
+        journal.Churn(40);
+        var cursor = UsnJournalState.ResumeAfterBaseline(before, journal.TryGetState());
+
+        // The quarter of an hour before the first tick, which nothing used to read.
+        journal.Churn(60);
+
+        var result = Scan(journal).Run(cursor, new FakeFileStateStore());
+
+        Assert.Equal(UsnReadStatus.Ok, result.Status);
+        Assert.Equal(100, result.RecordsRead);
+    }
+
+    [Fact]
+    public void A_journal_that_wrapped_during_the_baseline_is_picked_up_from_where_it_is_now()
+    {
+        var journal = new FakeCircularJournal { Capacity = Capacity };
+        var before = journal.TryGetState();
+
+        journal.Churn(Capacity * 2);
+
+        Assert.Equal(UsnCursor.None, UsnJournalState.ResumeAfterBaseline(before, journal.TryGetState()));
+        Assert.Equal(UsnCursor.None, UsnJournalState.ResumeAfterBaseline(null, journal.TryGetState()));
+        Assert.Equal(UsnCursor.None, UsnJournalState.ResumeAfterBaseline(before, null));
+    }
+
+    [Fact]
+    public void A_baseline_that_never_finished_asks_for_another()
+    {
+        var journal = new FakeCircularJournal { Capacity = Capacity };
+        journal.Churn(100);
+
+        var result = Scan(journal).Run(UsnCursor.Unresumable, new FakeFileStateStore());
+
+        Assert.Equal(DeferralKind.NeedsBaseline, result.Deferral);
+    }
+
     // --- Machinery. ---
 
     private static Tier2Scanner Scan(IUsnJournal journal)

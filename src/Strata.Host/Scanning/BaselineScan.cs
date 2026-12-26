@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Microsoft.Data.Sqlite;
 using Strata.Core.Model;
 using Strata.Core.Scanning;
 using Strata.Platform;
@@ -79,9 +80,17 @@ internal static class BaselineScan
         // draw a stalled bar.
         onPhase?.Invoke(ScanPhase.Preparing);
 
+        // The sink empties the volume's files and the scan refills them, minutes apart. If the scan
+        // never finishes, a tick resuming from the old position would find almost nothing recorded
+        // and count every changed file as new. Left like this, it asks for a baseline instead.
+        SetCursor(connection, volumeId, UsnCursor.Unresumable);
+
         using var sink = new SqliteFileSink(connection, volumeId);
 
         onPhase?.Invoke(ScanPhase.Reading);
+
+        // Before the first directory is read: whatever changes from here on, the first tick reads.
+        var journalBefore = JournalState(volume);
 
         var result = scanner.Scan(volume, sink, cancellationToken);
 
@@ -113,11 +122,38 @@ internal static class BaselineScan
         // meant the next tick failed exactly as before and asked for another baseline. Observed on
         // C: after a successful 125 s rescan: still "journal reset or cursor trimmed; a full
         // baseline is needed", with no sequence of user actions that could clear it.
-        IncrementalRepository.ResetCursor(connection, volumeId);
+        SetCursor(connection, volumeId, UsnJournalState.ResumeAfterBaseline(journalBefore, JournalState(volume)));
 
         writeClock.Stop();
 
         return new BaselineOutcome(result, writeClock.Elapsed, sink.RowsWritten, snapshotId);
+    }
+
+    /// <summary>Where the volume's journal stands, or null when it has none to read.</summary>
+    private static UsnJournalState? JournalState(VolumeIdentity volume)
+    {
+        if (!volume.SupportsUsnJournal)
+        {
+            return null;
+        }
+
+        using var journal = new Win32UsnJournal(volume);
+
+        return journal.TryGetState();
+    }
+
+    private static void SetCursor(SqliteConnection connection, long volumeId, UsnCursor cursor)
+    {
+        if (!cursor.IsSet)
+        {
+            IncrementalRepository.ResetCursor(connection, volumeId);
+            return;
+        }
+
+        using var transaction = connection.BeginTransaction();
+
+        IncrementalRepository.SaveCursor(connection, transaction, volumeId, cursor);
+        transaction.Commit();
     }
 
     /// <summary>Turns stored settings into scan options.</summary>

@@ -26,12 +26,50 @@ public readonly record struct UsnJournalState(ulong JournalId, long FirstUsn, lo
     /// </remarks>
     public bool CanResumeFrom(UsnCursor cursor)
         => cursor.JournalId == JournalId && cursor.NextUsn >= FirstUsn && cursor.NextUsn <= NextUsn;
+
+    /// <summary>
+    /// Where incremental scanning picks up after a baseline: at the journal's position from
+    /// <em>before</em> the scan read its first directory.
+    /// </summary>
+    /// <remarks>
+    /// Picking up at the end of the journal instead left everything between the scan passing a
+    /// directory and the first tick, some fifteen minutes later, read by neither. On E: that lost
+    /// 17 to 50 GB of deletions at a time, which then read as drift and asked for another baseline.
+    /// <para>
+    /// Reading records the scan has already seen the effect of is harmless: a tick compares what is
+    /// recorded with what is on disk now, and finds no difference.
+    /// </para>
+    /// <para>
+    /// None when there is no such position, or when the journal wrapped past it while the scan ran.
+    /// Starting fresh is then all that is left.
+    /// </para>
+    /// </remarks>
+    public static UsnCursor ResumeAfterBaseline(UsnJournalState? before, UsnJournalState? after)
+    {
+        if (before is not { } opening || after is not { } closing)
+        {
+            return UsnCursor.None;
+        }
+
+        var cursor = new UsnCursor(opening.JournalId, opening.NextUsn);
+
+        return closing.CanResumeFrom(cursor) ? cursor : UsnCursor.None;
+    }
 }
 
 /// <summary>A persisted position in a volume's change journal.</summary>
 public readonly record struct UsnCursor(ulong JournalId, long NextUsn)
 {
     public static readonly UsnCursor None = new(0, 0);
+
+    /// <summary>
+    /// A position no journal can be resumed from, which makes a tick ask for a baseline.
+    /// </summary>
+    /// <remarks>
+    /// Real journal IDs are creation timestamps, so 1 is never one. Different from
+    /// <see cref="None"/>, which means "start from wherever the journal is now".
+    /// </remarks>
+    public static readonly UsnCursor Unresumable = new(1, 0);
 
     public bool IsSet => JournalId != 0;
 }
